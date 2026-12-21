@@ -77,4 +77,9 @@ public interface GroupMessageService extends IService<GroupMessage> {
      * @param message
      */
     void saveMessage(GroupMessage message);
+
+    /**
+     * AI 机器人向群聊发送消息并广播给全部非机器人成员
+     */
+    GroupMessageVO sendBotMessage(Long groupId, Long botUserId, String botNickName, String content, Long atUserId);
 }

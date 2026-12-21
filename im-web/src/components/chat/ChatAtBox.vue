@@ -62,8 +62,9 @@ const showMembers = computed(() => {
   if (isOwner && allName.startsWith(props.searchText)) {
     list.push({ userId: -1, showNickName: allName });
   }
+  const kw = props.searchText.trim().toLowerCase();
   props.members.forEach((m) => {
-    if (m.userId != userId && !m.quit && m.showNickName.startsWith(props.searchText)) {
+    if (m.userId != userId && !m.quit && (!kw || m.showNickName.toLowerCase().includes(kw))) {
       list.push(m);
     }
   });

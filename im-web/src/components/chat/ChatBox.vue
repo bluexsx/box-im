@@ -3,7 +3,12 @@
     <el-container>
       <el-header height="60px">
         <div class="title">{{ title }}</div>
-        <el-icon class="btn-side" :title="isGroup ? '群聊信息' : '聊天信息'" @click="onClickMore"><MoreFilled /></el-icon>
+        <div class="header-actions">
+          <el-button v-if="isGroup && group && !group.quit" class="btn-ai-collab" type="primary" plain size="small" :icon="Cpu" @click="openAiDrawer">
+            AI 协作
+          </el-button>
+          <el-icon class="btn-side" :title="isGroup ? '群聊信息' : '聊天信息'" @click="onClickMore"><MoreFilled /></el-icon>
+        </div>
       </el-header>
       <el-main class="main-wrap">
         <el-container>
@@ -116,6 +121,12 @@
       :group="group"
       :group-member-map="groupMemberMap"
       @locateInChat="locateMessage" />
+    <ChatAiDrawer
+      v-if="isGroup && group"
+      ref="aiDrawerRef"
+      :group-id="group.id"
+      @reload-group="loadGroup(group.id)"
+      @at-bot="onAtMember" />
   </div>
 </template>
 
@@ -123,7 +134,8 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Loading, MoreFilled, Promotion, Warning } from '@element-plus/icons-vue';
+import { Cpu, Loading, MoreFilled, Promotion, Warning } from '@element-plus/icons-vue';
+import ChatAiDrawer from '@/components/chat/ChatAiDrawer.vue';
 import ChatMessageItem from '@/components/chat/ChatMessageItem.vue';
 import ChatInput, { type ChatInputSubmitItem } from '@/components/chat/ChatInput.vue';
 import ChatEmotion from '@/components/chat/ChatEmotion.vue';
@@ -703,6 +715,11 @@ const onAtMember = (member: { userId: number; showNickName: string }) => {
   } as never);
 };
 
+const aiDrawerRef = ref<InstanceType<typeof ChatAiDrawer>>();
+const openAiDrawer = () => {
+  aiDrawerRef.value?.open('bots');
+};
+
 const onAudioStateChange = (state: string, message: ChatMessage) => {
   if (state !== 'PLAYING') {
     return;
@@ -966,10 +983,17 @@ onUnmounted(() => {
       font-size: var(--im-font-size-larger);
     }
 
-    .btn-side {
+    .header-actions {
       position: absolute;
       right: 20px;
       top: 0;
+      height: 60px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .btn-side {
       height: 60px;
       font-size: 20px;
       cursor: pointer;

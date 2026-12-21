@@ -30,6 +30,9 @@
         <div v-show="currentComponent === 'modifyPassword'" class="tab-content">
           <ModifyPassword ref="modifyPasswordRef" />
         </div>
+        <div v-show="currentComponent === 'aiSettings'" class="tab-content">
+          <AiSettings ref="aiSettingsRef" />
+        </div>
       </div>
     </el-container>
   </el-container>
@@ -38,7 +41,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, type Component } from 'vue';
 import { useRoute } from 'vue-router';
-import { Lock, Setting, User } from '@element-plus/icons-vue';
+import { Cpu, Lock, Setting, User } from '@element-plus/icons-vue';
+import AiSettings from '@/components/setting/AiSettings.vue';
 import ModifyPassword from '@/components/setting/ModifyPassword.vue';
 import PersonalInfo from '@/components/setting/PersonalInfo.vue';
 import UserConfig from '@/components/setting/UserConfig.vue';
@@ -60,17 +64,20 @@ const currentTab = ref(0);
 const personalInfoRef = ref<TabExpose>();
 const userConfigRef = ref<TabExpose>();
 const modifyPasswordRef = ref<TabExpose>();
+const aiSettingsRef = ref<TabExpose>();
 const menuItems = computed<MenuItem[]>(() => [
   { label: '个人资料', icon: User, component: 'personalInfo' },
   { label: '通用设置', icon: Setting, component: 'userConfig' },
-  { label: '修改密码', icon: Lock, component: 'modifyPassword' }
+  { label: '修改密码', icon: Lock, component: 'modifyPassword' },
+  { label: 'AI 助手配置', icon: Cpu, component: 'aiSettings' }
 ]);
 const currentTabItem = computed(() => menuItems.value[currentTab.value] || menuItems.value[0]);
 const currentComponent = computed(() => currentTabItem.value?.component || '');
 const refMap: Record<string, () => TabExpose | undefined> = {
   personalInfo: () => personalInfoRef.value,
   userConfig: () => userConfigRef.value,
-  modifyPassword: () => modifyPasswordRef.value
+  modifyPassword: () => modifyPasswordRef.value,
+  aiSettings: () => aiSettingsRef.value
 };
 
 const onClickTab = () => {

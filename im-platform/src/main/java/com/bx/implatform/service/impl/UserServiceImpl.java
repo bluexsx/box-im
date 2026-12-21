@@ -59,6 +59,9 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
         if (Objects.isNull(user)) {
             throw new GlobalException("用户不存在");
         }
+        if (Objects.equals(user.getType(), 3)) {
+            throw new GlobalException("AI 机器人系统账号不允许直接登录");
+        }
         if (user.getIsBanned()) {
             String tip = String.format("您的账号因'%s'已被管理员封禁,请联系客服!",user.getReason());
             throw new GlobalException(tip);
@@ -96,6 +99,9 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
         User user = this.getById(userId);
         if (Objects.isNull(user)) {
             throw new GlobalException("用户不存在");
+        }
+        if (Objects.equals(user.getType(), 3)) {
+            throw new GlobalException("AI 机器人系统账号不允许直接登录");
         }
         if (user.getIsBanned()) {
             String tip = String.format("您的账号因'%s'被管理员封禁,请联系客服!",user.getReason());

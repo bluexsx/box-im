@@ -11,10 +11,13 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.bx.imclient.IMClient;
 import com.bx.imcommon.contant.IMConstant;
+import com.bx.imcommon.enums.IMTerminalType;
 import com.bx.imcommon.model.IMGroupMessage;
 import com.bx.imcommon.model.IMUserInfo;
 import com.bx.imcommon.util.CommaTextUtils;
 import com.bx.imcommon.util.ThreadPoolExecutorFactory;
+import com.bx.implatform.ai.service.AiGroupOrchestrator;
+import com.bx.implatform.ai.service.AiWorkspaceService;
 import com.bx.implatform.annotation.RedisLock;
 import com.bx.implatform.contant.Constant;
 import com.bx.implatform.contant.RedisKey;
@@ -64,6 +67,8 @@ public class GroupMessageServiceImpl extends ServiceImpl<GroupMessageMapper, Gro
     private final IMClient imClient;
     private final SensitiveFilterUtil sensitiveFilterUtil;
     private final RedissonClient redissonClient;
+    private final AiGroupOrchestrator aiGroupOrchestrator;
+    private final AiWorkspaceService aiWorkspaceService;
     private static final ScheduledThreadPoolExecutor EXECUTOR = ThreadPoolExecutorFactory.getThreadPoolExecutor();
 
     @Override
@@ -101,6 +106,49 @@ public class GroupMessageServiceImpl extends ServiceImpl<GroupMessageMapper, Gro
         sendMessage.setData(vo);
         imClient.sendGroupMessage(sendMessage);
         log.info("发送群聊消息,发送id:{},群聊id:{},内容:{}", session.getUserId(), dto.getGroupId(), dto.getContent());
+        // 异步检测是否 @ 了群内 AI 机器人或触发快捷工作流指令
+        aiGroupOrchestrator.onGroupMessageSent(message, dto.getAtUserIds());
+        return vo;
+    }
+
+    @Override
+    public GroupMessageVO sendBotMessage(Long groupId, Long botUserId, String botNickName, String content, Long atUserId) {
+        GroupMessage message = new GroupMessage();
+        message.setLocalId(IdWorker.getIdStr());
+        message.setGroupId(groupId);
+        message.setSendId(botUserId);
+        message.setSendNickName(botNickName);
+        message.setSendTime(new Date());
+        message.setContent(content);
+        message.setType(MessageType.TEXT.code());
+        message.setStatus(MessageStatus.PENDING.code());
+        message.setReceipt(false);
+        message.setReceiptOk(false);
+        if (atUserId != null && atUserId > 0) {
+            message.setAtUserIds(String.valueOf(atUserId));
+        }
+        // 通过代理调用以触发 @RedisLock，保证 seq_no 与自增 id 严格同序
+        try {
+            GroupMessageServiceImpl proxy = (GroupMessageServiceImpl) AopContext.currentProxy();
+            proxy.saveMessage(message);
+        } catch (IllegalStateException ex) {
+            saveMessage(message);
+        }
+
+        Set<Long> botIds = aiWorkspaceService.getAllBotUserIds();
+        List<Long> recvIds = groupMemberService.findUserIdsByGroupId(groupId).stream()
+            .filter(id -> !botIds.contains(id))
+            .collect(Collectors.toList());
+
+        GroupMessageVO vo = convert(message);
+        IMGroupMessage<GroupMessageVO> sendMessage = new IMGroupMessage<>();
+        sendMessage.setSender(new IMUserInfo(botUserId, IMTerminalType.WEB.code()));
+        sendMessage.setRecvIds(recvIds);
+        sendMessage.setSendToSelf(false);
+        sendMessage.setSendResult(false);
+        sendMessage.setData(vo);
+        imClient.sendGroupMessage(sendMessage);
+        log.info("AI 机器人发送群回复, botId:{}, groupId:{}, len:{}", botUserId, groupId, content.length());
         return vo;
     }
 

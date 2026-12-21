@@ -9,6 +9,7 @@ import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.bx.imclient.IMClient;
 import com.bx.imcommon.model.IMGroupMessage;
 import com.bx.imcommon.model.IMUserInfo;
+import com.bx.implatform.ai.service.AiWorkspaceService;
 import com.bx.implatform.annotation.RedisLock;
 import com.bx.implatform.contant.Constant;
 import com.bx.implatform.contant.RedisKey;
@@ -58,6 +59,9 @@ public class GroupServiceImpl extends ServiceImpl<GroupMapper, Group> implements
     @Lazy
     @Autowired
     private GroupMessageService groupMessageService;
+    @Lazy
+    @Autowired
+    private AiWorkspaceService aiWorkspaceService;
 
     @Transactional(rollbackFor = Exception.class)
     @Override
@@ -101,6 +105,8 @@ public class GroupServiceImpl extends ServiceImpl<GroupMapper, Group> implements
         if (!invitedMembers.isEmpty()) {
             groupMemberService.saveOrUpdateBatch(group.getId(), invitedMembers);
         }
+        // 新建群聊时自动拉入默认启用的 AI 机器人
+        aiWorkspaceService.autoJoinBotsForNewGroup(group.getId());
         GroupVO ownerVo = findById(group.getId());
         sendAddGroupMessage(ownerVo, Lists.newArrayList(), true);
         for (GroupMember groupMember : invitedMembers) {
