@@ -2,6 +2,7 @@ import request from '@/utils/request';
 import type {
   AiBotUpdateDTO,
   AiBotVO,
+  AiConfigTestVO,
   AiConfigUpdateDTO,
   AiConfigVO,
   AiKnowledgeDTO,
@@ -23,6 +24,13 @@ export const updateAiConfig = (data: AiConfigUpdateDTO) =>
     data
   });
 
+export const testAiConfig = (data?: AiConfigUpdateDTO) =>
+  request<AiConfigTestVO>({
+    url: '/ai/config/test',
+    method: 'post',
+    data: data || {}
+  });
+
 export const listAiBots = (groupId?: number) =>
   request<AiBotVO[]>({
     url: '/ai/bots',
@@ -42,6 +50,12 @@ export const toggleGroupAiBot = (groupId: number, botId: number, joined: boolean
     url: '/ai/group/toggle-bot',
     method: 'post',
     data: { groupId, botId, joined }
+  });
+
+export const joinAllGroupAiBots = (groupId: number) =>
+  request<AiBotVO[]>({
+    url: `/ai/group/${groupId}/join-all-bots`,
+    method: 'post'
   });
 
 export const listGroupAiTasks = (groupId: number, status = 'all') =>

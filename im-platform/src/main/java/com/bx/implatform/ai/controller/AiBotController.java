@@ -3,8 +3,10 @@ package com.bx.implatform.ai.controller;
 import com.bx.implatform.ai.dto.*;
 import com.bx.implatform.ai.entity.AiKnowledge;
 import com.bx.implatform.ai.entity.AiTask;
+import com.bx.implatform.ai.service.AiLlmClient;
 import com.bx.implatform.ai.service.AiWorkspaceService;
 import com.bx.implatform.ai.vo.AiBotVO;
+import com.bx.implatform.ai.vo.AiConfigTestVO;
 import com.bx.implatform.ai.vo.AiConfigVO;
 import com.bx.implatform.result.Result;
 import com.bx.implatform.result.ResultUtils;
@@ -25,6 +27,7 @@ import java.util.List;
 public class AiBotController {
 
     private final AiWorkspaceService workspaceService;
+    private final AiLlmClient llmClient;
 
     @GetMapping("/config")
     @Operation(summary = "获取 AI 全局配置")
@@ -36,6 +39,12 @@ public class AiBotController {
     @Operation(summary = "更新 AI 全局配置")
     public Result<AiConfigVO> updateConfig(@RequestBody AiConfigUpdateDTO dto) {
         return ResultUtils.success(workspaceService.updateConfig(dto));
+    }
+
+    @PostMapping("/config/test")
+    @Operation(summary = "真实请求大模型接口验证连通性")
+    public Result<AiConfigTestVO> testConfig(@RequestBody(required = false) AiConfigUpdateDTO dto) {
+        return ResultUtils.success(llmClient.testConnection(dto));
     }
 
     @GetMapping("/bots")
@@ -54,6 +63,12 @@ public class AiBotController {
     @Operation(summary = "一键邀请或移出群内 AI 机器人")
     public Result<List<AiBotVO>> toggleGroupBot(@Valid @RequestBody AiGroupBotToggleDTO dto) {
         return ResultUtils.success(workspaceService.toggleGroupBot(dto));
+    }
+
+    @PostMapping("/group/{groupId}/join-all-bots")
+    @Operation(summary = "一键将全部启用的 AI 角色拉入群聊")
+    public Result<List<AiBotVO>> joinAllBots(@PathVariable Long groupId) {
+        return ResultUtils.success(workspaceService.joinAllEnabledBots(groupId));
     }
 
     @GetMapping("/group/{groupId}/tasks")

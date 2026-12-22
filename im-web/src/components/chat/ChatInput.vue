@@ -394,12 +394,31 @@ const onKeydown = (e: KeyboardEvent) => {
 };
 
 const insertAtMember = (member: GroupMemberVO) => {
+  if (!contentRef.value) {
+    return;
+  }
   focus();
   nextTick(() => {
-    updateRange();
-    const range = blurRange.value;
-    if (!range) {
+    if (!contentRef.value) {
       return;
+    }
+    updateRange();
+    let range = blurRange.value;
+    if (!range || !contentRef.value.contains(range.startContainer)) {
+      if (!contentRef.value.childNodes.length) {
+        const line = newLine();
+        contentRef.value.appendChild(line);
+      }
+      const target = contentRef.value.lastChild || contentRef.value;
+      range = document.createRange();
+      range.selectNodeContents(target);
+      range.collapse(false);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      blurRange.value = range;
     }
     if (range.startContainer !== range.endContainer || range.startOffset !== range.endOffset) {
       range.deleteContents();

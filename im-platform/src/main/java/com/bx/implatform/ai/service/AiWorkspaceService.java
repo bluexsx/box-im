@@ -299,6 +299,52 @@ public class AiWorkspaceService {
         return listBots(dto.getGroupId());
     }
 
+    /**
+     * 一键将全部已启用的 AI 机器人拉入当前群聊
+     */
+    public List<AiBotVO> joinAllEnabledBots(Long groupId) {
+        UserSession session = SessionContext.getSession();
+        checkUserInGroup(groupId, session.getUserId());
+        Group group = groupMapper.selectById(groupId);
+        if (group == null || Boolean.TRUE.equals(group.getDissolve())) {
+            throw new GlobalException("群聊不存在或已解散");
+        }
+        List<AiBot> enabledBots = listAllBotEntities().stream()
+            .filter(b -> Boolean.TRUE.equals(b.getEnabled()))
+            .collect(Collectors.toList());
+        List<GroupMember> existingMembers = groupMemberService.findByGroupId(groupId, 0L);
+        Map<Long, GroupMember> byUserId = existingMembers.stream()
+            .collect(Collectors.toMap(GroupMember::getUserId, m -> m, (a, b) -> a));
+
+        List<GroupMember> toSave = new ArrayList<>();
+        List<String> newlyJoinedNames = new ArrayList<>();
+        Date now = new Date();
+        for (AiBot bot : enabledBots) {
+            GroupMember ex = byUserId.get(bot.getUserId());
+            if (ex == null || Boolean.TRUE.equals(ex.getQuit())) {
+                GroupMember gm = ex != null ? ex : new GroupMember();
+                gm.setGroupId(groupId);
+                gm.setUserId(bot.getUserId());
+                gm.setUserNickName(bot.getName());
+                gm.setHeadImage("");
+                gm.setQuit(false);
+                gm.setQuitTime(null);
+                gm.setCreatedTime(now);
+                if (gm.getIsDnd() == null) gm.setIsDnd(false);
+                if (gm.getIsTop() == null) gm.setIsTop(false);
+                toSave.add(gm);
+                newlyJoinedNames.add(bot.getName());
+            }
+        }
+        if (!toSave.isEmpty()) {
+            groupMemberService.saveOrUpdateBatch(groupId, toSave);
+            sendSystemTip(groupId, session.getUserId(),
+                String.format("%s 一键邀请 AI 团队（%s）加入了群聊，输入 @ 即可随时协作",
+                    session.getNickName(), String.join("、", newlyJoinedNames)));
+        }
+        return listBots(groupId);
+    }
+
     private void sendSystemTip(Long groupId, Long operatorId, String tipText) {
         try {
             GroupMessage msg = new GroupMessage();

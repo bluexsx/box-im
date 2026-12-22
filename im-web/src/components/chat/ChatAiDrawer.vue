@@ -11,7 +11,18 @@
       <el-tabs v-model="activeTab" class="drawer-tabs">
         <!-- Tab 1: 群内 AI 角色 -->
         <el-tab-pane label="AI 机器人" name="bots">
-          <div class="tip-box">开启开关即可把 AI 角色拉入本群（无需加好友），进群后在聊天框打 <code>@</code> 即可呼出。</div>
+          <div class="tip-box">
+            <div>开启开关即可把 AI 角色拉入本群（无需加好友），进群后在聊天框打 <code>@</code> 即可呼出。</div>
+            <el-button
+              v-if="hasUnjoinedBot"
+              type="primary"
+              size="small"
+              :loading="joiningAll"
+              style="margin-top: 8px"
+              @click="onJoinAllBots">
+              一键将全部 AI 角色拉入本群
+            </el-button>
+          </div>
           <div class="bot-list">
             <div v-for="bot in bots" :key="bot.id" class="bot-row">
               <div class="bot-row-head">
@@ -136,6 +147,7 @@ import {
   deleteAiKnowledge,
   deleteAiTask,
   getAiConfig,
+  joinAllGroupAiBots,
   listAiBots,
   listAiKnowledge,
   listGroupAiTasks,
@@ -158,6 +170,7 @@ const visible = ref(false);
 const loading = ref(false);
 const activeTab = ref('bots');
 const togglingBotId = ref<number | null>(null);
+const joiningAll = ref(false);
 
 const aiConfig = ref<AiConfigVO | null>(null);
 const bots = ref<AiBotVO[]>([]);
@@ -182,6 +195,7 @@ const newKb = reactive({
 });
 
 const openTaskCount = computed(() => tasks.value.filter((t) => t.status !== 'done').length);
+const hasUnjoinedBot = computed(() => bots.value.some((b) => b.enabled && !b.inGroup));
 const filteredTasks = computed(() =>
   taskFilter.value === 'all' ? tasks.value : tasks.value.filter((t) => t.status === taskFilter.value)
 );
@@ -228,9 +242,22 @@ const onToggleBot = async (bot: AiBotVO, joined: boolean) => {
   }
 };
 
+const onJoinAllBots = async () => {
+  joiningAll.value = true;
+  try {
+    bots.value = await joinAllGroupAiBots(props.groupId);
+    emit('reloadGroup');
+    ElMessage.success('已将全部启用的 AI 角色拉入本群，现在输入 @ 即可选择');
+  } finally {
+    joiningAll.value = false;
+  }
+};
+
 const onQuickAt = (bot: AiBotVO) => {
-  emit('atBot', { userId: bot.userId, showNickName: bot.name });
   visible.value = false;
+  setTimeout(() => {
+    emit('atBot', { userId: bot.userId, showNickName: bot.name });
+  }, 80);
 };
 
 const onCreateTask = async () => {

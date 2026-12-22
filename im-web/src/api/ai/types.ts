@@ -21,6 +21,18 @@ export interface AiConfigUpdateDTO {
   autoJoinNewGroup?: boolean;
 }
 
+export interface AiConfigTestVO {
+  ok: boolean;
+  mode: string;
+  statusCode?: number;
+  latencyMs?: number;
+  requestModel?: string;
+  returnedModel?: string;
+  totalTokens?: number;
+  replyPreview?: string;
+  errorMessage?: string;
+}
+
 export interface AiBotVO {
   id: number;
   userId: number;

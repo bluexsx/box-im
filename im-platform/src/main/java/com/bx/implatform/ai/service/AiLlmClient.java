@@ -4,9 +4,11 @@ import cn.hutool.core.util.StrUtil;
 import com.alibaba.fastjson.JSON;
 import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONObject;
+import com.bx.implatform.ai.dto.AiConfigUpdateDTO;
 import com.bx.implatform.ai.entity.AiBot;
 import com.bx.implatform.ai.entity.AiConfig;
 import com.bx.implatform.ai.entity.AiTask;
+import com.bx.implatform.ai.vo.AiConfigTestVO;
 import com.bx.implatform.entity.Group;
 import com.bx.implatform.entity.GroupMessage;
 import lombok.RequiredArgsConstructor;
@@ -55,6 +57,106 @@ public class AiLlmClient {
         return runSmartMock(group, bot, triggerMessage, historyMessages);
     }
 
+    /**
+     * 实测大模型真实 API 连通性（支持使用当前已保存配置，或前端表单中临时填写的参数覆盖测试）
+     */
+    public AiConfigTestVO testConnection(AiConfigUpdateDTO overrideDto) {
+        AiConfig saved = workspaceService.getRawConfig();
+        String mode = (overrideDto != null && StrUtil.isNotBlank(overrideDto.getMode()))
+            ? overrideDto.getMode().trim().toLowerCase()
+            : saved.getMode();
+        String baseUrl = (overrideDto != null && StrUtil.isNotBlank(overrideDto.getBaseUrl()))
+            ? overrideDto.getBaseUrl().trim()
+            : saved.getBaseUrl();
+        String apiKey = (overrideDto != null && StrUtil.isNotBlank(overrideDto.getApiKey()))
+            ? overrideDto.getApiKey().trim()
+            : saved.getApiKey();
+        String model = (overrideDto != null && StrUtil.isNotBlank(overrideDto.getModel()))
+            ? overrideDto.getModel().trim()
+            : saved.getModel();
+
+        AiConfigTestVO vo = new AiConfigTestVO();
+        vo.setMode(mode);
+        vo.setRequestModel(model);
+
+        if (!"llm".equalsIgnoreCase(mode)) {
+            vo.setOk(true);
+            vo.setStatusCode(200);
+            vo.setLatencyMs(1L);
+            vo.setReturnedModel("built-in-mock");
+            vo.setTotalTokens(0);
+            vo.setReplyPreview("当前选择的是「内置演示引擎 (Mock)」，不会请求外部大模型 API。切到「真实大模型」模式即可实测真实接口连通性。");
+            return vo;
+        }
+        if (StrUtil.isBlank(baseUrl) || StrUtil.isBlank(model)) {
+            vo.setOk(false);
+            vo.setErrorMessage("请填写完整的 API Base URL 和模型名称");
+            return vo;
+        }
+        String urlLower = baseUrl.toLowerCase();
+        if (!urlLower.contains("127.0.0.1") && !urlLower.contains("localhost") && StrUtil.isBlank(apiKey)) {
+            vo.setOk(false);
+            vo.setErrorMessage("未检测到 API Key，请先填写 API Key 再测试连通性");
+            return vo;
+        }
+
+        String endpoint = normalizeChatUrl(baseUrl);
+        JSONObject reqBody = new JSONObject();
+        reqBody.put("model", model);
+        reqBody.put("temperature", 0);
+        reqBody.put("max_tokens", 48);
+        reqBody.put("stream", false);
+        JSONArray msgs = new JSONArray();
+        JSONObject userMsg = new JSONObject();
+        userMsg.put("role", "user");
+        userMsg.put("content", "请简短回复：连通测试成功");
+        msgs.add(userMsg);
+        reqBody.put("messages", msgs);
+
+        long start = System.currentTimeMillis();
+        try {
+            HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(endpoint))
+                .timeout(Duration.ofSeconds(25))
+                .header("Content-Type", "application/json")
+                .header("Authorization", "Bearer " + StrUtil.blankToDefault(apiKey, "ollama"))
+                .POST(HttpRequest.BodyPublishers.ofString(reqBody.toJSONString()))
+                .build();
+
+            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            long latency = System.currentTimeMillis() - start;
+            vo.setLatencyMs(latency);
+            vo.setStatusCode(resp.statusCode());
+
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                JSONObject root = JSON.parseObject(resp.body());
+                vo.setOk(true);
+                vo.setReturnedModel(root.getString("model"));
+                JSONObject usage = root.getJSONObject("usage");
+                if (usage != null) {
+                    vo.setTotalTokens(usage.getInteger("total_tokens"));
+                }
+                JSONArray choices = root.getJSONArray("choices");
+                if (choices != null && !choices.isEmpty()) {
+                    JSONObject msg = choices.getJSONObject(0).getJSONObject("message");
+                    vo.setReplyPreview(msg != null ? StrUtil.sub(StrUtil.blankToDefault(msg.getString("content"), "").trim(), 0, 120) : "OK");
+                }
+                log.info("AI 连通性测试成功: endpoint={}, model={}, returnedModel={}, latency={}ms, tokens={}",
+                    endpoint, model, vo.getReturnedModel(), latency, vo.getTotalTokens());
+            } else {
+                vo.setOk(false);
+                vo.setErrorMessage("HTTP " + resp.statusCode() + ": " + StrUtil.sub(resp.body(), 0, 260));
+                log.warn("AI 连通性测试失败: endpoint={}, status={}, body={}", endpoint, resp.statusCode(), StrUtil.sub(resp.body(), 0, 200));
+            }
+        } catch (Exception e) {
+            vo.setOk(false);
+            vo.setLatencyMs(System.currentTimeMillis() - start);
+            vo.setErrorMessage("连接异常：" + e.getClass().getSimpleName() + " - " + e.getMessage());
+            log.warn("AI 连通性测试异常: endpoint={}, err={}", endpoint, e.getMessage());
+        }
+        return vo;
+    }
+
     private String runLiveLlm(
         AiConfig cfg,
         Group group,
@@ -62,13 +164,14 @@ public class AiLlmClient {
         GroupMessage triggerMessage,
         List<GroupMessage> historyMessages
     ) {
-        JSONArray messages = buildMessages(group, bot, triggerMessage, historyMessages);
+        JSONArray messages = buildMessages(cfg, group, bot, triggerMessage, historyMessages);
         JSONArray tools = toolService.buildToolSchemas();
         List<String> toolLogs = new ArrayList<>();
         boolean enableTools = true;
 
         String endpoint = normalizeChatUrl(cfg.getBaseUrl());
         String apiKey = StrUtil.blankToDefault(cfg.getApiKey(), "ollama");
+        long t0 = System.currentTimeMillis();
 
         try {
             for (int step = 0; step < 3; step++) {
@@ -153,6 +256,10 @@ public class AiLlmClient {
                 if (content.isEmpty()) {
                     content = "已完成协作处理，请在群右上角「AI协作」面板查看最新待办或群公告。";
                 }
+                JSONObject usage = root.getJSONObject("usage");
+                log.info("真实 LLM 群聊回复完成: bot={}, groupId={}, reqModel={}, retModel={}, latency={}ms, tokens={}",
+                    bot.getName(), group.getId(), cfg.getModel(), root.getString("model"),
+                    System.currentTimeMillis() - t0, usage != null ? usage.getInteger("total_tokens") : -1);
                 return decorateWithToolLogs(content, toolLogs);
             }
             return decorateWithToolLogs("已完成多步协作工具执行，请在群右上角「AI协作」面板查看结果。", toolLogs);
@@ -163,6 +270,7 @@ public class AiLlmClient {
     }
 
     private JSONArray buildMessages(
+        AiConfig cfg,
         Group group,
         AiBot bot,
         GroupMessage triggerMessage,
@@ -180,7 +288,9 @@ public class AiLlmClient {
                 .collect(Collectors.joining("\n"));
 
         String sysPrompt = bot.getSystemPrompt()
-            + "\n\n=== 当前群聊快照 ==="
+            + "\n\n=== 运行环境与群聊快照 ==="
+            + "\n当前接入的真实在线模型：" + StrUtil.blankToDefault(cfg.getModel(), "unknown")
+            + "（如群成员询问你的底层模型或验证是否已接入真实大模型，请如实告知当前配置模型名，无需回避）"
             + "\n群名称：" + StrUtil.blankToDefault(group.getName(), "工作群")
             + "\n当前群公告：" + StrUtil.blankToDefault(group.getNotice(), "（暂无）")
             + "\n当前未完成群待办：\n" + taskSnapshot

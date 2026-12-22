@@ -24,6 +24,7 @@
           <div class="preset-btns">
             <el-button size="small" @click="applyPreset('https://api.deepseek.com/v1', 'deepseek-chat')">DeepSeek</el-button>
             <el-button size="small" @click="applyPreset('https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-plus')">通义千问</el-button>
+            <el-button size="small" @click="applyPreset('https://generativelanguage.googleapis.com/v1beta/openai', 'gemini-4-neon')">Gemini 4 Neon</el-button>
             <el-button size="small" @click="applyPreset('https://api.openai.com/v1', 'gpt-4o-mini')">OpenAI</el-button>
             <el-button size="small" @click="applyPreset('https://open.bigmodel.cn/api/paas/v4', 'glm-4-plus')">智谱 GLM</el-button>
             <el-button size="small" @click="applyPreset('http://127.0.0.1:11434/v1', 'qwen2.5:7b')">本地 Ollama</el-button>
@@ -63,7 +64,20 @@
 
         <el-form-item>
           <el-button type="primary" :loading="savingConfig" @click="onSaveConfig">保存引擎配置</el-button>
+          <el-button type="success" plain :loading="testingConfig" @click="onTestConfig">测试模型连通性</el-button>
           <el-button v-if="config.hasApiKey" plain type="danger" @click="onClearKey">清空已存 Key</el-button>
+        </el-form-item>
+
+        <el-form-item v-if="testResult">
+          <el-alert
+            :type="testResult.ok ? 'success' : 'error'"
+            :closable="true"
+            show-icon
+            :title="testResult.ok
+              ? `连通实测成功（HTTP ${testResult.statusCode || 200} · 耗时 ${testResult.latencyMs || 0}ms · 服务端返回模型：${testResult.returnedModel || testResult.requestModel} · 消耗 ${testResult.totalTokens ?? 0} tokens）`
+              : `连通实测失败（耗时 ${testResult.latencyMs || 0}ms）`"
+            :description="testResult.ok ? `模型实测回复：${testResult.replyPreview}` : testResult.errorMessage"
+            @close="testResult = null" />
         </el-form-item>
       </el-form>
     </div>
@@ -182,13 +196,16 @@ import {
   getAiConfig,
   listAiBots,
   listAiKnowledge,
+  testAiConfig,
   updateAiBot,
   updateAiConfig
 } from '@/api/ai';
-import type { AiBotVO, AiConfigVO, AiKnowledgeVO } from '@/api/ai/types';
+import type { AiBotVO, AiConfigTestVO, AiConfigVO, AiKnowledgeVO } from '@/api/ai/types';
 
 const loading = ref(false);
 const savingConfig = ref(false);
+const testingConfig = ref(false);
+const testResult = ref<AiConfigTestVO | null>(null);
 const savingBot = ref(false);
 const savingKb = ref(false);
 
@@ -292,7 +309,29 @@ const onClearKey = async () => {
   await ElMessageBox.confirm('确定清空当前保存的大模型 API Key 吗？', '提示', { type: 'warning' });
   const updated = await updateAiConfig({ clearApiKey: true, mode: 'mock' });
   syncFormFromConfig(updated);
+  testResult.value = null;
   ElMessage.success('已清空 API Key 并切回演示模式');
+};
+
+const onTestConfig = async () => {
+  testingConfig.value = true;
+  testResult.value = null;
+  try {
+    const res = await testAiConfig({
+      mode: form.mode,
+      baseUrl: form.baseUrl,
+      apiKey: form.apiKey || undefined,
+      model: form.model
+    });
+    testResult.value = res;
+    if (res.ok) {
+      ElMessage.success(`连通测试通过（${res.latencyMs}ms）`);
+    } else {
+      ElMessage.error('模型连通测试未通过，请查看下方详细报错');
+    }
+  } finally {
+    testingConfig.value = false;
+  }
 };
 
 const onToggleBotEnabled = async (bot: AiBotVO) => {
