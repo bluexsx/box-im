@@ -9,16 +9,11 @@ import com.bx.imcommon.enums.IMTerminalType;
 import com.bx.imcommon.model.IMGroupMessage;
 import com.bx.imcommon.model.IMUserInfo;
 import com.bx.implatform.ai.dto.*;
-import com.bx.implatform.ai.entity.AiBot;
-import com.bx.implatform.ai.entity.AiConfig;
-import com.bx.implatform.ai.entity.AiKnowledge;
-import com.bx.implatform.ai.entity.AiTask;
-import com.bx.implatform.ai.mapper.AiBotMapper;
-import com.bx.implatform.ai.mapper.AiConfigMapper;
-import com.bx.implatform.ai.mapper.AiKnowledgeMapper;
-import com.bx.implatform.ai.mapper.AiTaskMapper;
+import com.bx.implatform.ai.entity.*;
+import com.bx.implatform.ai.mapper.*;
 import com.bx.implatform.ai.vo.AiBotVO;
 import com.bx.implatform.ai.vo.AiConfigVO;
+import com.bx.implatform.ai.vo.AiProviderVO;
 import com.bx.implatform.entity.Group;
 import com.bx.implatform.entity.GroupMember;
 import com.bx.implatform.entity.GroupMessage;
@@ -36,6 +31,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Lazy;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
@@ -46,13 +42,19 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class AiWorkspaceService {
 
+    public static final Set<String> BUILTIN_PROVIDER_CODES = Set.of(
+        "deepseek", "qwen", "gemini", "openai", "zhipu", "ollama"
+    );
+
     private final AiConfigMapper aiConfigMapper;
     private final AiBotMapper aiBotMapper;
+    private final AiProviderMapper aiProviderMapper;
     private final AiTaskMapper aiTaskMapper;
     private final AiKnowledgeMapper aiKnowledgeMapper;
     private final UserMapper userMapper;
     private final GroupMapper groupMapper;
     private final GroupMemberService groupMemberService;
+    private final PasswordEncoder passwordEncoder;
     private final IMClient imClient;
 
     @Lazy
@@ -79,22 +81,78 @@ public class AiWorkspaceService {
         return cfg;
     }
 
-    public boolean isLiveLlmReady(AiConfig cfg) {
-        if (cfg == null || !"llm".equalsIgnoreCase(cfg.getMode())) {
+    public boolean isProviderReady(AiProvider p) {
+        if (p == null || !Boolean.TRUE.equals(p.getEnabled())) {
             return false;
         }
-        if (StrUtil.isBlank(cfg.getBaseUrl()) || StrUtil.isBlank(cfg.getModel())) {
+        if (StrUtil.isBlank(p.getBaseUrl()) || StrUtil.isBlank(p.getModel())) {
             return false;
         }
-        String url = cfg.getBaseUrl().toLowerCase();
+        String url = p.getBaseUrl().toLowerCase();
         if (url.contains("127.0.0.1") || url.contains("localhost")) {
             return true;
         }
-        return StrUtil.isNotBlank(cfg.getApiKey());
+        return StrUtil.isNotBlank(p.getApiKey());
+    }
+
+    public AiProvider getDefaultReadyProvider() {
+        List<AiProvider> all = listAllProviderEntities();
+        // 优先取 isDefault 且已启用就绪的
+        for (AiProvider p : all) {
+            if (Boolean.TRUE.equals(p.getIsDefault()) && isProviderReady(p)) {
+                return p;
+            }
+        }
+        // 其次任意已启用就绪的服务商
+        for (AiProvider p : all) {
+            if (isProviderReady(p)) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    public AiProvider findProviderByCode(String code) {
+        if (StrUtil.isBlank(code)) {
+            return null;
+        }
+        LambdaQueryWrapper<AiProvider> q = Wrappers.lambdaQuery();
+        q.eq(AiProvider::getCode, code.trim());
+        return aiProviderMapper.selectOne(q);
+    }
+
+    /**
+     * 解析指定机器人应当调用的大模型服务商：
+     * - 直连服务商机器人（botType=provider）：严格只返回其绑定的对应服务商，绝不串台
+     * - 协作角色机器人（botType=role）：若显式绑定 providerCode 则返回它；否则返回默认就绪服务商
+     */
+    public AiProvider resolveProviderForBot(AiBot bot) {
+        if (bot == null) {
+            return getDefaultReadyProvider();
+        }
+        if ("provider".equalsIgnoreCase(bot.getBotType())) {
+            return findProviderByCode(bot.getProviderCode());
+        }
+        if (StrUtil.isNotBlank(bot.getProviderCode())) {
+            return findProviderByCode(bot.getProviderCode());
+        }
+        return getDefaultReadyProvider();
     }
 
     public AiConfigVO getPublicConfig() {
-        return toConfigVO(getRawConfig());
+        AiConfig cfg = getRawConfig();
+        AiProvider def = getDefaultReadyProvider();
+        AiConfigVO vo = new AiConfigVO();
+        vo.setMode(cfg.getMode());
+        vo.setEffectiveMode(def != null && !"mock".equalsIgnoreCase(cfg.getMode()) ? "llm" : "mock");
+        vo.setBaseUrl(def != null ? def.getBaseUrl() : cfg.getBaseUrl());
+        vo.setHasApiKey(def != null ? StrUtil.isNotBlank(def.getApiKey()) : StrUtil.isNotBlank(cfg.getApiKey()));
+        vo.setApiKeyMasked(maskKey(def != null ? def.getApiKey() : cfg.getApiKey()));
+        vo.setModel(def != null ? (def.getName() + " · " + def.getModel()) : cfg.getModel());
+        vo.setTemperature(cfg.getTemperature());
+        vo.setContextWindow(cfg.getContextWindow());
+        vo.setAutoJoinNewGroup(Boolean.TRUE.equals(cfg.getAutoJoinNewGroup()));
+        return vo;
     }
 
     public AiConfigVO updateConfig(AiConfigUpdateDTO dto) {
@@ -102,45 +160,18 @@ public class AiWorkspaceService {
         if ("mock".equalsIgnoreCase(dto.getMode()) || "llm".equalsIgnoreCase(dto.getMode())) {
             cfg.setMode(dto.getMode().toLowerCase());
         }
-        if (StrUtil.isNotBlank(dto.getBaseUrl())) {
-            cfg.setBaseUrl(dto.getBaseUrl().trim());
-        }
-        if (Boolean.TRUE.equals(dto.getClearApiKey())) {
-            cfg.setApiKey("");
-        } else if (StrUtil.isNotBlank(dto.getApiKey())) {
-            cfg.setApiKey(dto.getApiKey().trim());
-        }
-        if (StrUtil.isNotBlank(dto.getModel())) {
-            cfg.setModel(dto.getModel().trim());
-        }
         if (dto.getTemperature() != null) {
-            double t = Math.max(0.0, Math.min(1.5, dto.getTemperature()));
-            cfg.setTemperature(t);
+            cfg.setTemperature(Math.max(0.0, Math.min(1.5, dto.getTemperature())));
         }
         if (dto.getContextWindow() != null) {
-            int w = Math.max(4, Math.min(50, dto.getContextWindow()));
-            cfg.setContextWindow(w);
+            cfg.setContextWindow(Math.max(4, Math.min(50, dto.getContextWindow())));
         }
         if (dto.getAutoJoinNewGroup() != null) {
             cfg.setAutoJoinNewGroup(dto.getAutoJoinNewGroup());
         }
         cfg.setUpdatedTime(new Date());
         aiConfigMapper.updateById(cfg);
-        return toConfigVO(cfg);
-    }
-
-    private AiConfigVO toConfigVO(AiConfig cfg) {
-        AiConfigVO vo = new AiConfigVO();
-        vo.setMode(cfg.getMode());
-        vo.setEffectiveMode(isLiveLlmReady(cfg) ? "llm" : "mock");
-        vo.setBaseUrl(cfg.getBaseUrl());
-        vo.setHasApiKey(StrUtil.isNotBlank(cfg.getApiKey()));
-        vo.setApiKeyMasked(maskKey(cfg.getApiKey()));
-        vo.setModel(cfg.getModel());
-        vo.setTemperature(cfg.getTemperature());
-        vo.setContextWindow(cfg.getContextWindow());
-        vo.setAutoJoinNewGroup(Boolean.TRUE.equals(cfg.getAutoJoinNewGroup()));
-        return vo;
+        return getPublicConfig();
     }
 
     private String maskKey(String key) {
@@ -151,6 +182,302 @@ public class AiWorkspaceService {
             return "****";
         }
         return key.substring(0, 4) + "..." + key.substring(key.length() - 4);
+    }
+
+    // ==================== 独立大模型服务商管理 ====================
+
+    public List<AiProvider> listAllProviderEntities() {
+        LambdaQueryWrapper<AiProvider> q = Wrappers.lambdaQuery();
+        q.orderByAsc(AiProvider::getSortOrder).orderByAsc(AiProvider::getId);
+        return aiProviderMapper.selectList(q);
+    }
+
+    public List<AiProviderVO> listProviders() {
+        List<AiProvider> providers = listAllProviderEntities();
+        Map<String, AiBot> botByProviderCode = listAllBotEntities().stream()
+            .filter(b -> "provider".equalsIgnoreCase(b.getBotType()))
+            .collect(Collectors.toMap(AiBot::getProviderCode, b -> b, (a, b) -> a));
+
+        return providers.stream()
+            .map(p -> toProviderVO(p, botByProviderCode.get(p.getCode())))
+            .collect(Collectors.toList());
+    }
+
+    public AiProvider getProviderById(Long id) {
+        AiProvider p = aiProviderMapper.selectById(id);
+        if (p == null) {
+            throw new GlobalException("服务商配置不存在");
+        }
+        return p;
+    }
+
+    public AiProviderVO createProvider(AiProviderSaveDTO dto) {
+        if (StrUtil.isBlank(dto.getName())) {
+            throw new GlobalException("服务商/AI 名称不能为空");
+        }
+        if (StrUtil.isBlank(dto.getBaseUrl()) || StrUtil.isBlank(dto.getModel())) {
+            throw new GlobalException("API Base URL 和模型名称不能为空");
+        }
+        String code = StrUtil.isNotBlank(dto.getCode())
+            ? dto.getCode().trim().toLowerCase().replaceAll("[^a-z0-9_-]", "")
+            : "custom_" + UUID.randomUUID().toString().substring(0, 6);
+        if (findProviderByCode(code) != null) {
+            code = code + "_" + UUID.randomUUID().toString().substring(0, 4);
+        }
+
+        AiProvider p = new AiProvider();
+        p.setCode(code);
+        p.setName(dto.getName().trim());
+        p.setBaseUrl(dto.getBaseUrl().trim());
+        p.setApiKey(StrUtil.blankToDefault(dto.getApiKey(), "").trim());
+        p.setModel(dto.getModel().trim());
+        p.setTemperature(dto.getTemperature() != null ? Math.max(0.0, Math.min(1.5, dto.getTemperature())) : 0.4);
+        boolean enabled = dto.getEnabled() == null || Boolean.TRUE.equals(dto.getEnabled());
+        p.setEnabled(enabled);
+        p.setIsDefault(Boolean.TRUE.equals(dto.getIsDefault()));
+        p.setLastTestMsg("");
+        p.setSortOrder(200);
+        p.setUpdatedTime(new Date());
+        aiProviderMapper.insert(p);
+
+        if (Boolean.TRUE.equals(p.getIsDefault())) {
+            markOnlyDefaultProvider(p.getId());
+        }
+        AiBot directBot = syncDirectBotForProvider(p, true);
+        ensureConfigModeLlmIfAnyReady();
+        return toProviderVO(aiProviderMapper.selectById(p.getId()), directBot);
+    }
+
+    public AiProviderVO updateProvider(Long id, AiProviderSaveDTO dto) {
+        AiProvider p = getProviderById(id);
+        boolean wasEnabled = Boolean.TRUE.equals(p.getEnabled());
+
+        if (StrUtil.isNotBlank(dto.getName())) {
+            p.setName(dto.getName().trim());
+        }
+        if (StrUtil.isNotBlank(dto.getBaseUrl())) {
+            p.setBaseUrl(dto.getBaseUrl().trim());
+        }
+        if (Boolean.TRUE.equals(dto.getClearApiKey())) {
+            p.setApiKey("");
+        } else if (StrUtil.isNotBlank(dto.getApiKey())) {
+            p.setApiKey(dto.getApiKey().trim());
+        }
+        if (StrUtil.isNotBlank(dto.getModel())) {
+            p.setModel(dto.getModel().trim());
+        }
+        if (dto.getTemperature() != null) {
+            p.setTemperature(Math.max(0.0, Math.min(1.5, dto.getTemperature())));
+        }
+        if (dto.getEnabled() != null) {
+            p.setEnabled(dto.getEnabled());
+        }
+        if (dto.getIsDefault() != null) {
+            p.setIsDefault(dto.getIsDefault());
+        }
+        p.setUpdatedTime(new Date());
+        aiProviderMapper.updateById(p);
+
+        if (Boolean.TRUE.equals(p.getIsDefault())) {
+            markOnlyDefaultProvider(p.getId());
+        }
+
+        boolean newlyEnabled = !wasEnabled && Boolean.TRUE.equals(p.getEnabled());
+        AiBot directBot = syncDirectBotForProvider(p, newlyEnabled || Boolean.TRUE.equals(p.getEnabled()));
+        ensureConfigModeLlmIfAnyReady();
+        return toProviderVO(aiProviderMapper.selectById(p.getId()), directBot);
+    }
+
+    public void deleteProvider(Long id) {
+        AiProvider p = getProviderById(id);
+        if (BUILTIN_PROVIDER_CODES.contains(p.getCode())) {
+            throw new GlobalException("内置服务商不可删除，可点击停用");
+        }
+        LambdaQueryWrapper<AiBot> bq = Wrappers.lambdaQuery();
+        bq.eq(AiBot::getCode, "provider_" + p.getCode());
+        AiBot bot = aiBotMapper.selectOne(bq);
+        if (bot != null) {
+            bot.setEnabled(false);
+            bot.setAutoJoin(false);
+            aiBotMapper.updateById(bot);
+        }
+        aiProviderMapper.deleteById(id);
+    }
+
+    public void recordProviderTestResult(Long providerId, boolean ok, String msg) {
+        if (providerId == null) {
+            return;
+        }
+        AiProvider p = aiProviderMapper.selectById(providerId);
+        if (p == null) {
+            return;
+        }
+        p.setLastTestOk(ok);
+        p.setLastTestMsg(StrUtil.sub(StrUtil.blankToDefault(msg, ""), 0, 500));
+        p.setLastTestTime(new Date());
+        aiProviderMapper.updateById(p);
+    }
+
+    private void markOnlyDefaultProvider(Long defaultId) {
+        LambdaUpdateWrapper<AiProvider> uw = Wrappers.lambdaUpdate();
+        uw.ne(AiProvider::getId, defaultId).set(AiProvider::getIsDefault, false);
+        aiProviderMapper.update(null, uw);
+
+        AiProvider def = aiProviderMapper.selectById(defaultId);
+        if (def != null) {
+            AiConfig cfg = getRawConfig();
+            cfg.setBaseUrl(def.getBaseUrl());
+            cfg.setModel(def.getModel());
+            if (isProviderReady(def)) {
+                cfg.setMode("llm");
+            }
+            cfg.setUpdatedTime(new Date());
+            aiConfigMapper.updateById(cfg);
+        }
+    }
+
+    private void ensureConfigModeLlmIfAnyReady() {
+        AiProvider ready = getDefaultReadyProvider();
+        if (ready != null) {
+            AiConfig cfg = getRawConfig();
+            if (!"llm".equalsIgnoreCase(cfg.getMode())) {
+                cfg.setMode("llm");
+                cfg.setUpdatedTime(new Date());
+                aiConfigMapper.updateById(cfg);
+            }
+            // 若当前还没有默认服务商，自动把第一个就绪的服务商设为默认
+            boolean hasDef = listAllProviderEntities().stream().anyMatch(x -> Boolean.TRUE.equals(x.getIsDefault()) && isProviderReady(x));
+            if (!hasDef) {
+                ready.setIsDefault(true);
+                aiProviderMapper.updateById(ready);
+            }
+        }
+    }
+
+    /**
+     * 同步服务商与它专属的直连对话 AI 机器人；服务商启用时自动把该直连 AI 拉入所有活跃群聊！
+     */
+    private AiBot syncDirectBotForProvider(AiProvider p, boolean autoAddToActiveGroups) {
+        String botCode = "provider_" + p.getCode();
+        String userName = "ai_p_" + p.getCode();
+        LambdaQueryWrapper<AiBot> q = Wrappers.lambdaQuery();
+        q.eq(AiBot::getCode, botCode);
+        AiBot bot = aiBotMapper.selectOne(q);
+        boolean active = Boolean.TRUE.equals(p.getEnabled());
+
+        if (bot == null) {
+            User botUser = new User();
+            botUser.setUserName(userName);
+            botUser.setNickName(p.getName());
+            botUser.setHeadImage("");
+            botUser.setHeadImageThumb("");
+            botUser.setPassword(passwordEncoder.encode("BOT_" + UUID.randomUUID()));
+            botUser.setSex(0);
+            botUser.setIsBanned(false);
+            botUser.setReason("");
+            botUser.setType(AiBotBootstrapRunner.USER_TYPE_AI_BOT);
+            botUser.setSignature("[直连模型] " + p.getName() + " (" + p.getModel() + ")");
+            botUser.setCreatedTime(new Date());
+            userMapper.insert(botUser);
+
+            bot = new AiBot();
+            bot.setUserId(botUser.getId());
+            bot.setCode(botCode);
+            bot.setBotType("provider");
+            bot.setProviderCode(p.getCode());
+            bot.setName(p.getName());
+            bot.setBadge("直连模型");
+            bot.setDescription("直连 " + p.getName() + "（" + p.getModel() + "）直接对话，不走模拟引擎。");
+            bot.setSystemPrompt("你是直连 " + p.getName() + " API 的群聊 AI 对话助手。请直接、准确、简洁地回应群成员的问题，充分利用群聊上下文提供有价值的帮助。");
+            bot.setTriggerKeywords(p.getName() + "," + p.getCode());
+            bot.setEnabled(active);
+            bot.setAutoJoin(active);
+            bot.setSortOrder(100 + (p.getSortOrder() != null ? p.getSortOrder() : 0));
+            bot.setUpdatedTime(new Date());
+            aiBotMapper.insert(bot);
+
+            p.setBotUserId(botUser.getId());
+            aiProviderMapper.updateById(p);
+        } else {
+            boolean nameChanged = !p.getName().equals(bot.getName());
+            bot.setName(p.getName());
+            bot.setDescription("直连 " + p.getName() + "（" + p.getModel() + "）直接对话，不走模拟引擎。");
+            bot.setTriggerKeywords(p.getName() + "," + p.getCode());
+            bot.setEnabled(active);
+            bot.setAutoJoin(active);
+            bot.setUpdatedTime(new Date());
+            aiBotMapper.updateById(bot);
+
+            User botUser = userMapper.selectById(bot.getUserId());
+            if (botUser != null) {
+                botUser.setNickName(p.getName());
+                botUser.setSignature("[直连模型] " + p.getName() + " (" + p.getModel() + ")");
+                userMapper.updateById(botUser);
+            }
+            if (nameChanged) {
+                LambdaUpdateWrapper<GroupMember> gmUpdate = Wrappers.lambdaUpdate();
+                gmUpdate.eq(GroupMember::getUserId, bot.getUserId())
+                    .set(GroupMember::getUserNickName, p.getName())
+                    .set(GroupMember::getVersion, groupMemberService.getNextVersion());
+                groupMemberService.update(gmUpdate);
+            }
+            if (!Objects.equals(p.getBotUserId(), bot.getUserId())) {
+                p.setBotUserId(bot.getUserId());
+                aiProviderMapper.updateById(p);
+            }
+        }
+
+        // 服务商启用后，自动将其直连 AI 机器人拉入所有未解散群，立即可 @
+        if (active && autoAddToActiveGroups) {
+            addBotToAllActiveGroups(bot);
+        }
+        return bot;
+    }
+
+    private void addBotToAllActiveGroups(AiBot bot) {
+        LambdaQueryWrapper<Group> gq = Wrappers.lambdaQuery();
+        gq.eq(Group::getDissolve, false);
+        List<Group> groups = groupMapper.selectList(gq);
+        Date now = new Date();
+        for (Group g : groups) {
+            GroupMember ex = groupMemberService.findByGroupAndUserId(g.getId(), bot.getUserId());
+            if (ex == null || Boolean.TRUE.equals(ex.getQuit())) {
+                GroupMember gm = ex != null ? ex : new GroupMember();
+                gm.setGroupId(g.getId());
+                gm.setUserId(bot.getUserId());
+                gm.setUserNickName(bot.getName());
+                gm.setHeadImage("");
+                gm.setQuit(false);
+                gm.setQuitTime(null);
+                gm.setCreatedTime(now);
+                if (gm.getIsDnd() == null) gm.setIsDnd(false);
+                if (gm.getIsTop() == null) gm.setIsTop(false);
+                groupMemberService.saveOrUpdateBatch(g.getId(), List.of(gm));
+            }
+        }
+    }
+
+    private AiProviderVO toProviderVO(AiProvider p, AiBot bot) {
+        AiProviderVO vo = new AiProviderVO();
+        vo.setId(p.getId());
+        vo.setCode(p.getCode());
+        vo.setName(p.getName());
+        vo.setBaseUrl(p.getBaseUrl());
+        vo.setHasApiKey(StrUtil.isNotBlank(p.getApiKey()));
+        vo.setApiKeyMasked(maskKey(p.getApiKey()));
+        vo.setModel(p.getModel());
+        vo.setTemperature(p.getTemperature());
+        vo.setEnabled(Boolean.TRUE.equals(p.getEnabled()));
+        vo.setReady(isProviderReady(p));
+        vo.setIsDefault(Boolean.TRUE.equals(p.getIsDefault()));
+        vo.setBuiltin(BUILTIN_PROVIDER_CODES.contains(p.getCode()));
+        vo.setBotId(bot != null ? bot.getId() : null);
+        vo.setBotUserId(bot != null ? bot.getUserId() : p.getBotUserId());
+        vo.setLastTestOk(p.getLastTestOk());
+        vo.setLastTestMsg(p.getLastTestMsg());
+        vo.setLastTestTime(p.getLastTestTime());
+        vo.setSortOrder(p.getSortOrder());
+        return vo;
     }
 
     // ==================== AI 机器人角色管理 ====================
@@ -176,7 +503,13 @@ public class AiWorkspaceService {
         Set<Long> groupUserIds = groupId != null
             ? new HashSet<>(groupMemberService.findUserIdsByGroupId(groupId))
             : Collections.emptySet();
-        return listAllBotEntities().stream().map(bot -> toBotVO(bot, groupUserIds.contains(bot.getUserId()))).collect(Collectors.toList());
+        Map<String, AiProvider> providerMap = listAllProviderEntities().stream()
+            .collect(Collectors.toMap(AiProvider::getCode, p -> p, (a, b) -> a));
+        AiProvider defaultProvider = getDefaultReadyProvider();
+
+        return listAllBotEntities().stream()
+            .map(bot -> toBotVO(bot, groupUserIds.contains(bot.getUserId()), providerMap, defaultProvider))
+            .collect(Collectors.toList());
     }
 
     public AiBotVO updateBot(Long botId, AiBotUpdateDTO dto) {
@@ -201,6 +534,9 @@ public class AiWorkspaceService {
         if (dto.getTriggerKeywords() != null) {
             bot.setTriggerKeywords(dto.getTriggerKeywords().trim());
         }
+        if (dto.getProviderCode() != null && !"provider".equalsIgnoreCase(bot.getBotType())) {
+            bot.setProviderCode(dto.getProviderCode().trim());
+        }
         if (dto.getEnabled() != null) {
             bot.setEnabled(dto.getEnabled());
         }
@@ -210,7 +546,6 @@ public class AiWorkspaceService {
         bot.setUpdatedTime(new Date());
         aiBotMapper.updateById(bot);
 
-        // 同步更新 im_user 和已有群成员里的展示昵称
         User botUser = userMapper.selectById(bot.getUserId());
         if (botUser != null) {
             botUser.setNickName(bot.getName());
@@ -219,17 +554,16 @@ public class AiWorkspaceService {
         }
         if (nameChanged) {
             LambdaUpdateWrapper<GroupMember> gmUpdate = Wrappers.lambdaUpdate();
-            gmUpdate.eq(GroupMember::getUserId, bot.getUserId());
-            gmUpdate.set(GroupMember::getUserNickName, bot.getName());
-            gmUpdate.set(GroupMember::getVersion, groupMemberService.getNextVersion());
+            gmUpdate.eq(GroupMember::getUserId, bot.getUserId())
+                .set(GroupMember::getUserNickName, bot.getName())
+                .set(GroupMember::getVersion, groupMemberService.getNextVersion());
             groupMemberService.update(gmUpdate);
         }
-        return toBotVO(bot, false);
+        Map<String, AiProvider> providerMap = listAllProviderEntities().stream()
+            .collect(Collectors.toMap(AiProvider::getCode, p -> p, (a, b) -> a));
+        return toBotVO(bot, false, providerMap, getDefaultReadyProvider());
     }
 
-    /**
-     * 新建群聊时自动拉入已启用且 autoJoin=true 的 AI 机器人
-     */
     public void autoJoinBotsForNewGroup(Long groupId) {
         AiConfig cfg = getRawConfig();
         if (!Boolean.TRUE.equals(cfg.getAutoJoinNewGroup())) {
@@ -256,12 +590,9 @@ public class AiWorkspaceService {
             members.add(gm);
         }
         groupMemberService.saveOrUpdateBatch(groupId, members);
-        log.info("新建群聊 {} 自动加入默认 AI 机器人: {}", groupId, autoBots.stream().map(AiBot::getName).collect(Collectors.joining(",")));
+        log.info("新建群聊 {} 自动加入 AI 成员: {}", groupId, autoBots.stream().map(AiBot::getName).collect(Collectors.joining(",")));
     }
 
-    /**
-     * 群成员一键将指定 AI 机器人拉入群或移出群（无需先加好友）
-     */
     public List<AiBotVO> toggleGroupBot(AiGroupBotToggleDTO dto) {
         UserSession session = SessionContext.getSession();
         checkUserInGroup(dto.getGroupId(), session.getUserId());
@@ -288,20 +619,17 @@ public class AiWorkspaceService {
             if (gm.getIsTop() == null) gm.setIsTop(false);
             groupMemberService.saveOrUpdateBatch(dto.getGroupId(), List.of(gm));
             sendSystemTip(dto.getGroupId(), session.getUserId(),
-                String.format("%s 邀请 AI 助手「%s」加入了群聊，输入 @%s 即可协助工作", session.getNickName(), bot.getName(), bot.getName()));
+                String.format("%s 邀请 AI「%s」加入了群聊，输入 @%s 即可直接对话", session.getNickName(), bot.getName(), bot.getName()));
         } else {
             if (existing != null && !Boolean.TRUE.equals(existing.getQuit())) {
                 groupMemberService.removeByGroupAndUserId(dto.getGroupId(), bot.getUserId());
                 sendSystemTip(dto.getGroupId(), session.getUserId(),
-                    String.format("%s 将 AI 助手「%s」移出了群聊", session.getNickName(), bot.getName()));
+                    String.format("%s 将 AI「%s」移出了群聊", session.getNickName(), bot.getName()));
             }
         }
         return listBots(dto.getGroupId());
     }
 
-    /**
-     * 一键将全部已启用的 AI 机器人拉入当前群聊
-     */
     public List<AiBotVO> joinAllEnabledBots(Long groupId) {
         UserSession session = SessionContext.getSession();
         checkUserInGroup(groupId, session.getUserId());
@@ -339,7 +667,7 @@ public class AiWorkspaceService {
         if (!toSave.isEmpty()) {
             groupMemberService.saveOrUpdateBatch(groupId, toSave);
             sendSystemTip(groupId, session.getUserId(),
-                String.format("%s 一键邀请 AI 团队（%s）加入了群聊，输入 @ 即可随时协作",
+                String.format("%s 一键邀请 AI（%s）加入了群聊，输入 @ 即可随时对话",
                     session.getNickName(), String.join("、", newlyJoinedNames)));
         }
         return listBots(groupId);
@@ -387,11 +715,18 @@ public class AiWorkspaceService {
         }
     }
 
-    private AiBotVO toBotVO(AiBot bot, boolean inGroup) {
+    private AiBotVO toBotVO(
+        AiBot bot,
+        boolean inGroup,
+        Map<String, AiProvider> providerMap,
+        AiProvider defaultProvider
+    ) {
         AiBotVO vo = new AiBotVO();
         vo.setId(bot.getId());
         vo.setUserId(bot.getUserId());
         vo.setCode(bot.getCode());
+        vo.setBotType(StrUtil.blankToDefault(bot.getBotType(), "role"));
+        vo.setProviderCode(StrUtil.blankToDefault(bot.getProviderCode(), ""));
         vo.setName(bot.getName());
         vo.setBadge(bot.getBadge());
         vo.setDescription(bot.getDescription());
@@ -401,6 +736,19 @@ public class AiWorkspaceService {
         vo.setAutoJoin(Boolean.TRUE.equals(bot.getAutoJoin()));
         vo.setSortOrder(bot.getSortOrder());
         vo.setInGroup(inGroup);
+
+        AiProvider effective = StrUtil.isNotBlank(bot.getProviderCode())
+            ? providerMap.get(bot.getProviderCode())
+            : defaultProvider;
+        if (effective != null) {
+            vo.setProviderName(effective.getName());
+            vo.setProviderModel(effective.getModel());
+            vo.setProviderReady(isProviderReady(effective));
+        } else {
+            vo.setProviderName("内置演示引擎");
+            vo.setProviderModel("Mock");
+            vo.setProviderReady(false);
+        }
         return vo;
     }
 
@@ -428,7 +776,6 @@ public class AiWorkspaceService {
             throw new GlobalException("待办标题不能为空");
         }
         String title = dto.getTitle().trim();
-        // 去重：同群同标题未完成任务直接复用
         LambdaQueryWrapper<AiTask> dupQ = Wrappers.lambdaQuery();
         dupQ.eq(AiTask::getGroupId, groupId)
             .eq(AiTask::getTitle, title)

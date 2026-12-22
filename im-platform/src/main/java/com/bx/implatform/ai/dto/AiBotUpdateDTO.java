@@ -9,6 +9,7 @@ public class AiBotUpdateDTO {
     private String description;
     private String systemPrompt;
     private String triggerKeywords;
+    private String providerCode;
     private Boolean enabled;
     private Boolean autoJoin;
 }

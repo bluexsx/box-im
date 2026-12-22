@@ -21,9 +21,44 @@ export interface AiConfigUpdateDTO {
   autoJoinNewGroup?: boolean;
 }
 
+export interface AiProviderVO {
+  id: number;
+  code: string;
+  name: string;
+  baseUrl: string;
+  apiKeyMasked: string;
+  hasApiKey: boolean;
+  model: string;
+  temperature: number;
+  enabled: boolean;
+  ready: boolean;
+  isDefault: boolean;
+  builtin: boolean;
+  botId?: number | null;
+  botUserId?: number | null;
+  lastTestOk?: boolean | null;
+  lastTestMsg?: string;
+  lastTestTime?: string | null;
+  sortOrder: number;
+}
+
+export interface AiProviderSaveDTO {
+  code?: string;
+  name?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  model?: string;
+  temperature?: number;
+  enabled?: boolean;
+  isDefault?: boolean;
+}
+
 export interface AiConfigTestVO {
   ok: boolean;
   mode: string;
+  providerCode?: string;
+  providerName?: string;
   statusCode?: number;
   latencyMs?: number;
   requestModel?: string;
@@ -37,6 +72,11 @@ export interface AiBotVO {
   id: number;
   userId: number;
   code: string;
+  botType: 'role' | 'provider';
+  providerCode: string;
+  providerName: string;
+  providerModel: string;
+  providerReady: boolean;
   name: string;
   badge: string;
   description: string;
@@ -54,6 +94,7 @@ export interface AiBotUpdateDTO {
   description?: string;
   systemPrompt?: string;
   triggerKeywords?: string;
+  providerCode?: string;
   enabled?: boolean;
   autoJoin?: boolean;
 }

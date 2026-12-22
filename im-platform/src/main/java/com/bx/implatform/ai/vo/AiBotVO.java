@@ -7,6 +7,11 @@ public class AiBotVO {
     private Long id;
     private Long userId;
     private String code;
+    private String botType;
+    private String providerCode;
+    private String providerName;
+    private String providerModel;
+    private Boolean providerReady;
     private String name;
     private String badge;
     private String description;

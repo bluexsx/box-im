@@ -1,110 +1,122 @@
 <template>
   <div class="ai-settings" v-loading="loading">
-    <!-- 1. 大模型引擎配置 -->
+    <!-- 1. 独立大模型服务商（每家一个独立直连对话 AI） -->
     <div class="form-section">
       <div class="section-head">
-        <h4 class="section-title">
-          <el-icon><Cpu /></el-icon>
-          <span>大模型引擎配置</span>
-        </h4>
-        <el-tag :type="config.effectiveMode === 'llm' ? 'success' : 'warning'" effect="light">
-          {{ config.effectiveMode === 'llm' ? `真实大模型 · ${config.model}` : '内置演示模式 (Mock)' }}
-        </el-tag>
+        <div>
+          <h4 class="section-title">
+            <el-icon><Cpu /></el-icon>
+            <span>大模型服务商（各家独立配置 · 启用后群里直接 @服务商名 对话）</span>
+          </h4>
+          <div class="section-sub">
+            每个服务商拥有独立的 API Key、模型与专属直连 AI 机器人（如 @DeepSeek、@通义千问、@Gemini），回复末尾均附真实 HTTP 溯源回执。
+          </div>
+        </div>
+        <el-button type="primary" size="small" @click="openNewProvider">+ 新增自定义模型 AI</el-button>
       </div>
 
-      <el-form label-width="125px" class="ai-form">
-        <el-form-item label="运行模式">
-          <el-radio-group v-model="form.mode">
-            <el-radio-button value="mock">内置演示引擎（零配置体验）</el-radio-button>
-            <el-radio-button value="llm">真实大模型（OpenAI 兼容接口）</el-radio-button>
-          </el-radio-group>
-        </el-form-item>
-
-        <el-form-item v-if="form.mode === 'llm'" label="快捷服务商">
-          <div class="preset-btns">
-            <el-button size="small" @click="applyPreset('https://api.deepseek.com/v1', 'deepseek-chat')">DeepSeek</el-button>
-            <el-button size="small" @click="applyPreset('https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-plus')">通义千问</el-button>
-            <el-button size="small" @click="applyPreset('https://generativelanguage.googleapis.com/v1beta/openai', 'gemini-4-neon')">Gemini 4 Neon</el-button>
-            <el-button size="small" @click="applyPreset('https://api.openai.com/v1', 'gpt-4o-mini')">OpenAI</el-button>
-            <el-button size="small" @click="applyPreset('https://open.bigmodel.cn/api/paas/v4', 'glm-4-plus')">智谱 GLM</el-button>
-            <el-button size="small" @click="applyPreset('http://127.0.0.1:11434/v1', 'qwen2.5:7b')">本地 Ollama</el-button>
-          </div>
-        </el-form-item>
-
-        <el-form-item label="API Base URL">
-          <el-input v-model="form.baseUrl" placeholder="例如 https://api.deepseek.com/v1" />
-        </el-form-item>
-
-        <el-form-item label="API Key">
-          <el-input
-            v-model="form.apiKey"
-            type="password"
-            show-password
-            :placeholder="config.hasApiKey ? `已保存密钥（${config.apiKeyMasked}），留空则保持不变` : '填写对应平台 API Key（本地 Ollama 可留空）'" />
-        </el-form-item>
-
-        <el-form-item label="模型名称">
-          <div class="inline-grid">
-            <el-input v-model="form.model" placeholder="deepseek-chat / qwen-plus / gpt-4o-mini" />
-            <div class="num-field">
-              <span class="sub-label">群上下文条数</span>
-              <el-input-number v-model="form.contextWindow" :min="4" :max="50" controls-position="right" />
+      <div class="provider-grid">
+        <div v-for="p in providers" :key="p.id" class="provider-card" :class="{ ready: p.ready, 'is-default': p.isDefault }">
+          <div class="provider-head">
+            <div class="provider-title">
+              <strong class="provider-name">@{{ p.name }}</strong>
+              <el-tag v-if="p.isDefault" size="small" type="primary" effect="dark">默认引擎</el-tag>
+              <el-tag v-if="p.ready" size="small" type="success" effect="light">已就绪 · 可直接@</el-tag>
+              <el-tag v-else-if="p.enabled" size="small" type="danger" effect="light">缺少 Key</el-tag>
+              <el-tag v-else size="small" type="info" effect="plain">未启用</el-tag>
             </div>
-            <div class="num-field">
-              <span class="sub-label">温度</span>
-              <el-input-number v-model="form.temperature" :min="0" :max="1.5" :step="0.1" :precision="1" controls-position="right" />
+            <el-switch
+              :model-value="p.enabled"
+              size="small"
+              :loading="togglingProviderId === p.id"
+              @change="(val: string | number | boolean) => onToggleProviderEnabled(p, Boolean(val))" />
+          </div>
+
+          <div class="provider-meta">
+            <div><span class="meta-k">模型：</span><code>{{ p.model }}</code></div>
+            <div class="ellipsis" :title="p.baseUrl"><span class="meta-k">接口：</span>{{ p.baseUrl }}</div>
+            <div>
+              <span class="meta-k">密钥：</span>
+              <span v-if="p.hasApiKey" class="key-ok">{{ p.apiKeyMasked }}</span>
+              <span v-else class="key-empty">未填写</span>
             </div>
           </div>
-        </el-form-item>
 
-        <el-form-item label="建群自动入群">
-          <el-switch v-model="form.autoJoinNewGroup" />
-          <span class="form-tip">开启后，新建群聊时自动拉入下方勾选了「默认进群」的 AI 机器人</span>
-        </el-form-item>
+          <div v-if="p.lastTestOk !== null && p.lastTestOk !== undefined" class="provider-test-bar" :class="p.lastTestOk ? 'ok' : 'fail'">
+            <span>{{ p.lastTestOk ? '✅ 实测连通：' : '❌ 实测失败：' }}{{ p.lastTestMsg }}</span>
+          </div>
 
-        <el-form-item>
-          <el-button type="primary" :loading="savingConfig" @click="onSaveConfig">保存引擎配置</el-button>
-          <el-button type="success" plain :loading="testingConfig" @click="onTestConfig">测试模型连通性</el-button>
-          <el-button v-if="config.hasApiKey" plain type="danger" @click="onClearKey">清空已存 Key</el-button>
-        </el-form-item>
-
-        <el-form-item v-if="testResult">
-          <el-alert
-            :type="testResult.ok ? 'success' : 'error'"
-            :closable="true"
-            show-icon
-            :title="testResult.ok
-              ? `连通实测成功（HTTP ${testResult.statusCode || 200} · 耗时 ${testResult.latencyMs || 0}ms · 服务端返回模型：${testResult.returnedModel || testResult.requestModel} · 消耗 ${testResult.totalTokens ?? 0} tokens）`
-              : `连通实测失败（耗时 ${testResult.latencyMs || 0}ms）`"
-            :description="testResult.ok ? `模型实测回复：${testResult.replyPreview}` : testResult.errorMessage"
-            @close="testResult = null" />
-        </el-form-item>
-      </el-form>
+          <div class="provider-actions">
+            <el-button size="small" type="primary" plain @click="openEditProvider(p)">配置</el-button>
+            <el-button size="small" type="success" plain :loading="testingProviderId === p.id" @click="onQuickTestProvider(p)">测试连通</el-button>
+            <el-button v-if="!p.isDefault && p.ready" size="small" plain @click="onSetDefaultProvider(p)">设为默认</el-button>
+            <el-button v-if="!p.builtin" size="small" type="danger" link @click="onDeleteProvider(p)">删除</el-button>
+          </div>
+        </div>
+      </div>
     </div>
 
-    <!-- 2. 多角色 AI 机器人管理 -->
+    <!-- 2. 默认协作角色与通用参数 -->
     <div class="form-section">
       <div class="section-head">
-        <h4 class="section-title">
-          <el-icon><MagicStick /></el-icon>
-          <span>多角色 AI 机器人（群内可直接 @ 触发）</span>
-        </h4>
+        <div>
+          <h4 class="section-title">
+            <el-icon><MagicStick /></el-icon>
+            <span>默认协作角色（支持为每个角色指定绑定不同服务商）</span>
+          </h4>
+          <div class="section-sub">角色负责总结待办、改群公告、查知识库等协作任务；未绑定特定服务商时跟随上方「默认引擎」。</div>
+        </div>
       </div>
+
+      <div class="global-bar">
+        <div class="global-item">
+          <span>协作角色引擎：</span>
+          <el-radio-group v-model="globalForm.mode" size="small" @change="onSaveGlobal">
+            <el-radio-button value="llm">调用已配置真实大模型</el-radio-button>
+            <el-radio-button value="mock">强制内置演示引擎 (Mock)</el-radio-button>
+          </el-radio-group>
+        </div>
+        <div class="global-item">
+          <span>上下文条数：</span>
+          <el-input-number v-model="globalForm.contextWindow" :min="4" :max="50" size="small" controls-position="right" @change="onSaveGlobal" />
+        </div>
+        <div class="global-item">
+          <span>建群自动入群：</span>
+          <el-switch v-model="globalForm.autoJoinNewGroup" size="small" @change="onSaveGlobal" />
+        </div>
+      </div>
+
       <div class="bot-grid">
-        <div v-for="bot in bots" :key="bot.id" class="bot-card">
+        <div v-for="bot in roleBots" :key="bot.id" class="bot-card">
           <div class="bot-card-top">
             <div class="bot-title-wrap">
               <span class="bot-name">@{{ bot.name }}</span>
               <el-tag size="small" effect="plain">{{ bot.badge }}</el-tag>
-              <el-tag v-if="bot.autoJoin" size="small" type="success" effect="light">默认进群</el-tag>
+              <el-tag size="small" :type="bot.providerReady ? 'success' : 'warning'" effect="light">
+                {{ bot.providerName }} · {{ bot.providerModel }}
+              </el-tag>
             </div>
             <div class="bot-actions">
               <el-switch v-model="bot.enabled" size="small" @change="onToggleBotEnabled(bot)" />
-              <el-button link type="primary" size="small" @click="openEditBot(bot)">编辑提示词</el-button>
+              <el-button link type="primary" size="small" @click="openEditBot(bot)">编辑</el-button>
             </div>
           </div>
           <div class="bot-desc">{{ bot.description }}</div>
-          <div class="bot-kw">触发词：{{ bot.triggerKeywords || '原生 @ 触发' }}</div>
+          <div class="bot-bind-row">
+            <span class="meta-k">绑定服务商：</span>
+            <el-select
+              :model-value="bot.providerCode || ''"
+              size="small"
+              style="width: 210px"
+              @change="(val: string) => onChangeBotProvider(bot, val)">
+              <el-option value="" label="跟随默认服务商" />
+              <el-option
+                v-for="p in providers"
+                :key="p.code"
+                :value="p.code"
+                :label="`${p.name} (${p.model})${p.ready ? '' : ' [未就绪]'}`" />
+            </el-select>
+          </div>
         </div>
       </div>
     </div>
@@ -114,7 +126,7 @@
       <div class="section-head">
         <h4 class="section-title">
           <el-icon><Collection /></el-icon>
-          <span>全团队共享知识库（AI 回答时自动检索）</span>
+          <span>全团队共享知识库（协作角色回答时自动检索）</span>
         </h4>
         <el-button type="primary" plain size="small" @click="kbDialogVisible = true">+ 新增知识条目</el-button>
       </div>
@@ -134,11 +146,84 @@
       <el-empty v-else description="暂无团队知识库" :image-size="60" />
     </div>
 
+    <!-- 新增 / 编辑服务商弹窗 -->
+    <el-dialog
+      v-model="providerDialogVisible"
+      :title="editingProviderId ? `配置服务商：@${providerForm.name}` : '新增自定义大模型 AI'"
+      width="560px"
+      destroy-on-close>
+      <el-form label-width="115px">
+        <el-form-item label="群内 @ 名称">
+          <el-input v-model="providerForm.name" maxlength="24" placeholder="例如 DeepSeek / 通义千问 / Gemini / 豆包" />
+        </el-form-item>
+        <el-form-item label="API Base URL">
+          <el-input v-model="providerForm.baseUrl" placeholder="例如 https://api.deepseek.com/v1" />
+        </el-form-item>
+        <el-form-item label="API Key">
+          <el-input
+            v-model="providerForm.apiKey"
+            type="password"
+            show-password
+            :placeholder="editingProviderHasKey ? `已保存密钥（${editingProviderKeyMask}），留空保持不变` : '填入该服务商 API Key（本地 Ollama 可留空）'" />
+        </el-form-item>
+        <el-form-item label="模型名称">
+          <el-input v-model="providerForm.model" placeholder="例如 deepseek-chat / qwen-plus / gemini-4-neon" />
+        </el-form-item>
+        <el-form-item label="采样温度">
+          <el-input-number v-model="providerForm.temperature" :min="0" :max="1.5" :step="0.1" :precision="1" />
+        </el-form-item>
+        <el-form-item label="启用并自动进群">
+          <el-switch v-model="providerForm.enabled" />
+          <span class="form-tip">启用后自动创建/激活专属 @{{ providerForm.name || '模型' }} 机器人并拉入群聊</span>
+        </el-form-item>
+        <el-form-item label="设为默认引擎">
+          <el-switch v-model="providerForm.isDefault" />
+          <span class="form-tip">默认协作角色（@AI助手/@AI纪要等）未单独指定时使用此服务商</span>
+        </el-form-item>
+        <el-form-item v-if="dialogTestResult">
+          <el-alert
+            :type="dialogTestResult.ok ? 'success' : 'error'"
+            show-icon
+            :closable="false"
+            :title="dialogTestResult.ok
+              ? `实测成功（HTTP ${dialogTestResult.statusCode} · ${dialogTestResult.latencyMs}ms · 返回模型 ${dialogTestResult.returnedModel || dialogTestResult.requestModel} · ${dialogTestResult.totalTokens ?? 0} tokens）`
+              : `实测失败（${dialogTestResult.latencyMs || 0}ms）`"
+            :description="dialogTestResult.ok ? `模型回复：${dialogTestResult.replyPreview}` : dialogTestResult.errorMessage" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <div class="dialog-footer-spread">
+          <div>
+            <el-button v-if="editingProviderId" type="success" plain :loading="testingDialogProvider" @click="onTestInDialog">
+              先测试连通性
+            </el-button>
+            <el-button v-if="editingProviderId && editingProviderHasKey" type="danger" plain @click="onClearProviderKey">
+              清空 Key
+            </el-button>
+          </div>
+          <div>
+            <el-button @click="providerDialogVisible = false">取消</el-button>
+            <el-button type="primary" :loading="savingProvider" @click="onSaveProvider">保存并生效</el-button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
+
     <!-- 编辑角色提示词弹窗 -->
-    <el-dialog v-model="botDialogVisible" :title="`编辑角色：${editingBot.name}`" width="560px" destroy-on-close>
-      <el-form label-width="100px">
+    <el-dialog v-model="botDialogVisible" :title="`编辑角色：@${editingBot.name}`" width="560px" destroy-on-close>
+      <el-form label-width="105px">
         <el-form-item label="机器人昵称">
           <el-input v-model="editingBot.name" maxlength="20" />
+        </el-form-item>
+        <el-form-item label="绑定服务商">
+          <el-select v-model="editingBot.providerCode" style="width: 100%">
+            <el-option value="" label="跟随默认服务商" />
+            <el-option
+              v-for="p in providers"
+              :key="p.code"
+              :value="p.code"
+              :label="`${p.name} (${p.model})${p.ready ? '' : ' [未就绪]'}`" />
+          </el-select>
         </el-form-item>
         <el-form-item label="角色标签">
           <el-input v-model="editingBot.badge" maxlength="20" />
@@ -150,7 +235,7 @@
           <el-input v-model="editingBot.triggerKeywords" placeholder="逗号分隔，例如 纪要,总结,/总结" />
         </el-form-item>
         <el-form-item label="系统提示词">
-          <el-input v-model="editingBot.systemPrompt" type="textarea" :rows="6" placeholder="定义该 AI 角色的职责与回复风格" />
+          <el-input v-model="editingBot.systemPrompt" type="textarea" :rows="6" />
         </el-form-item>
         <el-form-item label="建群默认加入">
           <el-switch v-model="editingBot.autoJoin" />
@@ -158,7 +243,7 @@
       </el-form>
       <template #footer>
         <el-button @click="botDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="savingBot" @click="onSaveBot">保存角色配置</el-button>
+        <el-button type="primary" :loading="savingBot" @click="onSaveBot">保存角色</el-button>
       </template>
     </el-dialog>
 
@@ -187,54 +272,63 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Collection, Cpu, MagicStick } from '@element-plus/icons-vue';
 import {
   addAiKnowledge,
+  createAiProvider,
   deleteAiKnowledge,
+  deleteAiProvider,
   getAiConfig,
   listAiBots,
   listAiKnowledge,
-  testAiConfig,
+  listAiProviders,
+  testAiProvider,
   updateAiBot,
-  updateAiConfig
+  updateAiConfig,
+  updateAiProvider
 } from '@/api/ai';
-import type { AiBotVO, AiConfigTestVO, AiConfigVO, AiKnowledgeVO } from '@/api/ai/types';
+import type { AiBotVO, AiConfigTestVO, AiKnowledgeVO, AiProviderVO } from '@/api/ai/types';
 
 const loading = ref(false);
-const savingConfig = ref(false);
-const testingConfig = ref(false);
-const testResult = ref<AiConfigTestVO | null>(null);
-const savingBot = ref(false);
-const savingKb = ref(false);
-
-const config = ref<AiConfigVO>({
-  mode: 'mock',
-  effectiveMode: 'mock',
-  baseUrl: 'https://api.deepseek.com/v1',
-  apiKeyMasked: '',
-  hasApiKey: false,
-  model: 'deepseek-chat',
-  temperature: 0.4,
-  contextWindow: 20,
-  autoJoinNewGroup: true
-});
-
-const form = reactive({
-  mode: 'mock' as 'mock' | 'llm',
-  baseUrl: 'https://api.deepseek.com/v1',
-  apiKey: '',
-  model: 'deepseek-chat',
-  temperature: 0.4,
-  contextWindow: 20,
-  autoJoinNewGroup: true
-});
-
+const providers = ref<AiProviderVO[]>([]);
 const bots = ref<AiBotVO[]>([]);
 const knowledgeList = ref<AiKnowledgeVO[]>([]);
 
+const togglingProviderId = ref<number | null>(null);
+const testingProviderId = ref<number | null>(null);
+
+const globalForm = reactive({
+  mode: 'llm' as 'mock' | 'llm',
+  contextWindow: 20,
+  autoJoinNewGroup: true
+});
+
+const roleBots = computed(() => bots.value.filter((b) => b.botType !== 'provider'));
+
+// 服务商编辑弹窗状态
+const providerDialogVisible = ref(false);
+const editingProviderId = ref<number | null>(null);
+const editingProviderHasKey = ref(false);
+const editingProviderKeyMask = ref('');
+const savingProvider = ref(false);
+const testingDialogProvider = ref(false);
+const dialogTestResult = ref<AiConfigTestVO | null>(null);
+
+const providerForm = reactive({
+  name: '',
+  baseUrl: '',
+  apiKey: '',
+  model: '',
+  temperature: 0.4,
+  enabled: true,
+  isDefault: false
+});
+
+// 角色编辑弹窗
 const botDialogVisible = ref(false);
+const savingBot = ref(false);
 const editingBotId = ref<number>(0);
 const editingBot = reactive({
   name: '',
@@ -242,10 +336,13 @@ const editingBot = reactive({
   description: '',
   triggerKeywords: '',
   systemPrompt: '',
-  autoJoin: false
+  providerCode: '',
+  autoJoin: true
 });
 
+// 知识库弹窗
 const kbDialogVisible = ref(false);
+const savingKb = ref(false);
 const newKb = reactive({
   title: '',
   category: '团队规范',
@@ -253,90 +350,174 @@ const newKb = reactive({
   content: ''
 });
 
-const syncFormFromConfig = (cfg: AiConfigVO) => {
-  config.value = cfg;
-  form.mode = cfg.mode;
-  form.baseUrl = cfg.baseUrl;
-  form.apiKey = '';
-  form.model = cfg.model;
-  form.temperature = cfg.temperature ?? 0.4;
-  form.contextWindow = cfg.contextWindow ?? 20;
-  form.autoJoinNewGroup = cfg.autoJoinNewGroup;
+const refreshAll = async () => {
+  const [cfg, provs, botList, kbs] = await Promise.all([
+    getAiConfig(),
+    listAiProviders(),
+    listAiBots(),
+    listAiKnowledge()
+  ]);
+  globalForm.mode = cfg.mode;
+  globalForm.contextWindow = cfg.contextWindow ?? 20;
+  globalForm.autoJoinNewGroup = cfg.autoJoinNewGroup;
+  providers.value = provs;
+  bots.value = botList;
+  knowledgeList.value = kbs;
 };
 
 const init = async () => {
   loading.value = true;
   try {
-    const [cfg, botList, kbs] = await Promise.all([getAiConfig(), listAiBots(), listAiKnowledge()]);
-    syncFormFromConfig(cfg);
-    bots.value = botList;
-    knowledgeList.value = kbs;
+    await refreshAll();
   } finally {
     loading.value = false;
   }
 };
 
-const applyPreset = (url: string, model: string) => {
-  form.mode = 'llm';
-  form.baseUrl = url;
-  form.model = model;
+const openNewProvider = () => {
+  editingProviderId.value = null;
+  editingProviderHasKey.value = false;
+  editingProviderKeyMask.value = '';
+  dialogTestResult.value = null;
+  providerForm.name = '';
+  providerForm.baseUrl = 'https://api.openai.com/v1';
+  providerForm.apiKey = '';
+  providerForm.model = '';
+  providerForm.temperature = 0.4;
+  providerForm.enabled = true;
+  providerForm.isDefault = false;
+  providerDialogVisible.value = true;
 };
 
-const onSaveConfig = async () => {
-  savingConfig.value = true;
+const openEditProvider = (p: AiProviderVO) => {
+  editingProviderId.value = p.id;
+  editingProviderHasKey.value = p.hasApiKey;
+  editingProviderKeyMask.value = p.apiKeyMasked;
+  dialogTestResult.value = null;
+  providerForm.name = p.name;
+  providerForm.baseUrl = p.baseUrl;
+  providerForm.apiKey = '';
+  providerForm.model = p.model;
+  providerForm.temperature = p.temperature ?? 0.4;
+  providerForm.enabled = p.enabled;
+  providerForm.isDefault = p.isDefault;
+  providerDialogVisible.value = true;
+};
+
+const onTestInDialog = async () => {
+  if (!editingProviderId.value) return;
+  testingDialogProvider.value = true;
+  dialogTestResult.value = null;
   try {
-    const updated = await updateAiConfig({
-      mode: form.mode,
-      baseUrl: form.baseUrl,
-      apiKey: form.apiKey || undefined,
-      model: form.model,
-      temperature: form.temperature,
-      contextWindow: form.contextWindow,
-      autoJoinNewGroup: form.autoJoinNewGroup
+    const res = await testAiProvider(editingProviderId.value, {
+      name: providerForm.name,
+      baseUrl: providerForm.baseUrl,
+      apiKey: providerForm.apiKey || undefined,
+      model: providerForm.model
     });
-    syncFormFromConfig(updated);
-    ElMessage.success(
-      updated.effectiveMode === 'llm'
-        ? `已启用真实大模型：${updated.model}`
-        : '配置已保存（当前运行于内置演示引擎）'
-    );
+    dialogTestResult.value = res;
+    await refreshAll();
   } finally {
-    savingConfig.value = false;
+    testingDialogProvider.value = false;
   }
 };
 
-const onClearKey = async () => {
-  await ElMessageBox.confirm('确定清空当前保存的大模型 API Key 吗？', '提示', { type: 'warning' });
-  const updated = await updateAiConfig({ clearApiKey: true, mode: 'mock' });
-  syncFormFromConfig(updated);
-  testResult.value = null;
-  ElMessage.success('已清空 API Key 并切回演示模式');
-};
-
-const onTestConfig = async () => {
-  testingConfig.value = true;
-  testResult.value = null;
+const onQuickTestProvider = async (p: AiProviderVO) => {
+  testingProviderId.value = p.id;
   try {
-    const res = await testAiConfig({
-      mode: form.mode,
-      baseUrl: form.baseUrl,
-      apiKey: form.apiKey || undefined,
-      model: form.model
-    });
-    testResult.value = res;
+    const res = await testAiProvider(p.id);
+    await refreshAll();
     if (res.ok) {
-      ElMessage.success(`连通测试通过（${res.latencyMs}ms）`);
+      ElMessage.success(`${p.name} 实测连通（HTTP ${res.statusCode} · ${res.latencyMs}ms · 返回 ${res.returnedModel || res.requestModel}）`);
     } else {
-      ElMessage.error('模型连通测试未通过，请查看下方详细报错');
+      ElMessage.error(`${p.name} 实测失败：${res.errorMessage}`);
     }
   } finally {
-    testingConfig.value = false;
+    testingProviderId.value = null;
   }
+};
+
+const onSaveProvider = async () => {
+  if (!providerForm.name.trim() || !providerForm.baseUrl.trim() || !providerForm.model.trim()) {
+    ElMessage.warning('请填写完整名称、API Base URL 和模型名');
+    return;
+  }
+  savingProvider.value = true;
+  try {
+    const payload = {
+      name: providerForm.name.trim(),
+      baseUrl: providerForm.baseUrl.trim(),
+      apiKey: providerForm.apiKey || undefined,
+      model: providerForm.model.trim(),
+      temperature: providerForm.temperature,
+      enabled: providerForm.enabled,
+      isDefault: providerForm.isDefault
+    };
+    if (editingProviderId.value) {
+      await updateAiProvider(editingProviderId.value, payload);
+      ElMessage.success(`已保存 @${payload.name} 配置${payload.enabled ? '，可在群内直接 @对话' : ''}`);
+    } else {
+      await createAiProvider(payload);
+      ElMessage.success(`已创建专属直连 AI @${payload.name} 并加入活跃群聊`);
+    }
+    providerDialogVisible.value = false;
+    await refreshAll();
+  } finally {
+    savingProvider.value = false;
+  }
+};
+
+const onClearProviderKey = async () => {
+  if (!editingProviderId.value) return;
+  await ElMessageBox.confirm(`确认清空「${providerForm.name}」的 API Key 并停用吗？`, '提示', { type: 'warning' });
+  await updateAiProvider(editingProviderId.value, { clearApiKey: true, enabled: false });
+  providerDialogVisible.value = false;
+  await refreshAll();
+  ElMessage.success('已清空密钥并停用');
+};
+
+const onToggleProviderEnabled = async (p: AiProviderVO, enabled: boolean) => {
+  togglingProviderId.value = p.id;
+  try {
+    await updateAiProvider(p.id, { enabled });
+    await refreshAll();
+    ElMessage.success(enabled ? `已启用 @${p.name} 并同步到活跃群聊` : `已停用 @${p.name}`);
+  } finally {
+    togglingProviderId.value = null;
+  }
+};
+
+const onSetDefaultProvider = async (p: AiProviderVO) => {
+  await updateAiProvider(p.id, { isDefault: true, enabled: true });
+  await refreshAll();
+  ElMessage.success(`已将 ${p.name}（${p.model}）设为默认协作角色引擎`);
+};
+
+const onDeleteProvider = async (p: AiProviderVO) => {
+  await ElMessageBox.confirm(`确认删除自定义服务商「${p.name}」吗？`, '提示', { type: 'warning' });
+  await deleteAiProvider(p.id);
+  await refreshAll();
+  ElMessage.success('已删除');
+};
+
+const onSaveGlobal = async () => {
+  await updateAiConfig({
+    mode: globalForm.mode,
+    contextWindow: globalForm.contextWindow,
+    autoJoinNewGroup: globalForm.autoJoinNewGroup
+  });
+  await refreshAll();
 };
 
 const onToggleBotEnabled = async (bot: AiBotVO) => {
   await updateAiBot(bot.id, { enabled: bot.enabled });
-  ElMessage.success(`${bot.name} 已${bot.enabled ? '启用' : '停用'}`);
+  ElMessage.success(`@${bot.name} 已${bot.enabled ? '启用' : '停用'}`);
+};
+
+const onChangeBotProvider = async (bot: AiBotVO, providerCode: string) => {
+  await updateAiBot(bot.id, { providerCode });
+  await refreshAll();
+  ElMessage.success(`已更新 @${bot.name} 的绑定服务商`);
 };
 
 const openEditBot = (bot: AiBotVO) => {
@@ -346,6 +527,7 @@ const openEditBot = (bot: AiBotVO) => {
   editingBot.description = bot.description;
   editingBot.triggerKeywords = bot.triggerKeywords;
   editingBot.systemPrompt = bot.systemPrompt;
+  editingBot.providerCode = bot.providerCode || '';
   editingBot.autoJoin = bot.autoJoin;
   botDialogVisible.value = true;
 };
@@ -355,7 +537,7 @@ const onSaveBot = async () => {
   try {
     await updateAiBot(editingBotId.value, { ...editingBot });
     botDialogVisible.value = false;
-    bots.value = await listAiBots();
+    await refreshAll();
     ElMessage.success('AI 角色配置已更新');
   } finally {
     savingBot.value = false;
@@ -381,7 +563,7 @@ const onAddKb = async () => {
     newKb.content = '';
     kbDialogVisible.value = false;
     knowledgeList.value = await listAiKnowledge();
-    ElMessage.success('已写入团队知识库，群内 @AI 即可实时检索');
+    ElMessage.success('已写入团队知识库');
   } finally {
     savingKb.value = false;
   }
@@ -400,7 +582,7 @@ defineExpose({ init });
 <style scoped lang="scss">
 .ai-settings {
   padding: 16px;
-  max-width: 920px;
+  max-width: 980px;
 
   .form-section {
     background: #fff;
@@ -412,8 +594,9 @@ defineExpose({ init });
 
   .section-head {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
+    gap: 12px;
     margin-bottom: 14px;
   }
 
@@ -431,46 +614,141 @@ defineExpose({ init });
     }
   }
 
-  .preset-btns {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
-  .inline-grid {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    width: 100%;
-    flex-wrap: wrap;
-
-    > .el-input {
-      flex: 1;
-      min-width: 220px;
-    }
-  }
-
-  .num-field {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-
-    .sub-label {
-      font-size: 12.5px;
-      color: #6b7280;
-      white-space: nowrap;
-    }
-  }
-
-  .form-tip {
-    margin-left: 10px;
+  .section-sub {
+    margin-top: 4px;
     font-size: 12px;
     color: #6b7280;
   }
 
+  .provider-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+    gap: 12px;
+  }
+
+  .provider-card {
+    border: 1px solid #e5e7eb;
+    border-radius: 10px;
+    padding: 12px 14px;
+    background: #fafbfd;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+
+    &.ready {
+      background: #ffffff;
+      border-color: #c7d9ff;
+    }
+
+    &.is-default {
+      border-color: var(--im-color-primary);
+      box-shadow: 0 2px 10px rgba(37, 99, 235, 0.08);
+    }
+  }
+
+  .provider-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .provider-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .provider-name {
+    font-size: 14.5px;
+    color: #111827;
+  }
+
+  .provider-meta {
+    font-size: 12px;
+    color: #4b5563;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+
+    code {
+      background: #f1f5f9;
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: #1d4ed8;
+    }
+
+    .ellipsis {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
+
+  .meta-k {
+    color: #9ca3af;
+    font-size: 12px;
+  }
+
+  .key-ok {
+    color: #059669;
+    font-family: monospace;
+  }
+
+  .key-empty {
+    color: #d97706;
+  }
+
+  .provider-test-bar {
+    font-size: 11.5px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    line-height: 1.4;
+    word-break: break-all;
+
+    &.ok {
+      background: #ecfdf5;
+      color: #047857;
+    }
+
+    &.fail {
+      background: #fef2f2;
+      color: #b91c1c;
+    }
+  }
+
+  .provider-actions {
+    margin-top: auto;
+    padding-top: 4px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .global-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 16px;
+    padding: 10px 12px;
+    background: #f8fafc;
+    border-radius: 8px;
+    margin-bottom: 14px;
+    font-size: 12.5px;
+    color: #4b5563;
+  }
+
+  .global-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
   .bot-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
     gap: 12px;
   }
 
@@ -511,12 +789,13 @@ defineExpose({ init });
     font-size: 12.5px;
     color: #4b5563;
     line-height: 1.5;
-    margin-bottom: 6px;
+    margin-bottom: 8px;
   }
 
-  .bot-kw {
-    font-size: 11.5px;
-    color: #9ca3af;
+  .bot-bind-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
 
   .kb-list {
@@ -556,6 +835,19 @@ defineExpose({ init });
     margin-top: 6px;
     font-size: 11.5px;
     color: #9ca3af;
+  }
+
+  .form-tip {
+    margin-left: 10px;
+    font-size: 12px;
+    color: #6b7280;
+  }
+
+  .dialog-footer-spread {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
   }
 }
 </style>

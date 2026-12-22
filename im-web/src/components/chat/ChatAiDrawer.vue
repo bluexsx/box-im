@@ -1,18 +1,18 @@
 <template>
-  <el-drawer v-model="visible" title="群聊 AI 协同工作台" size="420px" destroy-on-close>
+  <el-drawer v-model="visible" title="群聊 AI 协同工作台" size="430px" destroy-on-close>
     <div class="ai-drawer" v-loading="loading">
       <div class="mode-strip">
         <el-tag :type="aiConfig?.effectiveMode === 'llm' ? 'success' : 'warning'" size="small">
-          {{ aiConfig?.effectiveMode === 'llm' ? `真实大模型 · ${aiConfig.model}` : '演示引擎 (Mock)' }}
+          {{ aiConfig?.effectiveMode === 'llm' ? `默认引擎 · ${aiConfig.model}` : '演示引擎 (Mock)' }}
         </el-tag>
-        <el-button link type="primary" size="small" @click="goAiSetting">配置模型 / Key</el-button>
+        <el-button link type="primary" size="small" @click="goAiSetting">管理各服务商 / API Key</el-button>
       </div>
 
       <el-tabs v-model="activeTab" class="drawer-tabs">
-        <!-- Tab 1: 群内 AI 角色 -->
-        <el-tab-pane label="AI 机器人" name="bots">
+        <!-- Tab 1: 群内 AI（分“直连大模型 AI”与“协作角色 AI”） -->
+        <el-tab-pane label="AI 成员" name="bots">
           <div class="tip-box">
-            <div>开启开关即可把 AI 角色拉入本群（无需加好友），进群后在聊天框打 <code>@</code> 即可呼出。</div>
+            <div>开启开关即可把 AI 拉入本群；每条真实 AI 回复末尾均附真实 HTTP 溯源回执（服务商/模型/耗时/Token）。</div>
             <el-button
               v-if="hasUnjoinedBot"
               type="primary"
@@ -20,15 +20,48 @@
               :loading="joiningAll"
               style="margin-top: 8px"
               @click="onJoinAllBots">
-              一键将全部 AI 角色拉入本群
+              一键将全部已启用 AI 拉入本群
             </el-button>
           </div>
+
+          <!-- 分组 1：服务商直连对话模型 -->
+          <div class="group-heading">直连大模型 AI（各服务商独立对话）</div>
           <div class="bot-list">
-            <div v-for="bot in bots" :key="bot.id" class="bot-row">
+            <div v-for="bot in providerBots" :key="bot.id" class="bot-row" :class="{ disabled: !bot.enabled }">
+              <div class="bot-row-head">
+                <div class="bot-row-title">
+                  <strong>@{{ bot.name }}</strong>
+                  <el-tag size="small" :type="bot.providerReady ? 'success' : 'info'" effect="light">
+                    {{ bot.providerModel }}
+                  </el-tag>
+                </div>
+                <el-switch
+                  v-if="bot.enabled"
+                  :model-value="bot.inGroup"
+                  :loading="togglingBotId === bot.id"
+                  @change="(val: string | number | boolean) => onToggleBot(bot, Boolean(val))" />
+                <el-button v-else link type="primary" size="small" @click="goAiSetting">去配置启用</el-button>
+              </div>
+              <div class="bot-row-desc">
+                {{ bot.providerReady ? `直连 ${bot.providerName} API（${bot.providerModel}），可直接 @${bot.name} 对话` : '尚未在设置页配置 API Key 或未启用' }}
+              </div>
+              <div v-if="bot.inGroup && bot.enabled" class="bot-row-footer">
+                <el-button type="primary" plain size="small" @click="onQuickAt(bot)">在群里 @{{ bot.name }}</el-button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 分组 2：默认协作角色 -->
+          <div class="group-heading" style="margin-top: 14px">默认协作角色 AI（工具/待办/知识库）</div>
+          <div class="bot-list">
+            <div v-for="bot in roleBots" :key="bot.id" class="bot-row">
               <div class="bot-row-head">
                 <div class="bot-row-title">
                   <strong>@{{ bot.name }}</strong>
                   <el-tag size="small" effect="plain">{{ bot.badge }}</el-tag>
+                  <el-tag size="small" :type="bot.providerReady ? 'success' : 'warning'" effect="light">
+                    {{ bot.providerName }}
+                  </el-tag>
                 </div>
                 <el-switch
                   :model-value="bot.inGroup"
@@ -194,6 +227,8 @@ const newKb = reactive({
   content: ''
 });
 
+const providerBots = computed(() => bots.value.filter((b) => b.botType === 'provider'));
+const roleBots = computed(() => bots.value.filter((b) => b.botType !== 'provider'));
 const openTaskCount = computed(() => tasks.value.filter((t) => t.status !== 'done').length);
 const hasUnjoinedBot = computed(() => bots.value.some((b) => b.enabled && !b.inGroup));
 const filteredTasks = computed(() =>
@@ -247,7 +282,7 @@ const onJoinAllBots = async () => {
   try {
     bots.value = await joinAllGroupAiBots(props.groupId);
     emit('reloadGroup');
-    ElMessage.success('已将全部启用的 AI 角色拉入本群，现在输入 @ 即可选择');
+    ElMessage.success('已将全部已启用的 AI 拉入本群，现在输入 @ 即可选择');
   } finally {
     joiningAll.value = false;
   }
@@ -349,12 +384,13 @@ defineExpose({ open });
     padding: 8px 10px;
     margin-bottom: 12px;
     line-height: 1.5;
+  }
 
-    code {
-      background: #e5e7eb;
-      padding: 0 4px;
-      border-radius: 4px;
-    }
+  .group-heading {
+    font-size: 12px;
+    font-weight: 700;
+    color: #6b7280;
+    margin-bottom: 8px;
   }
 
   .bot-list,
@@ -371,6 +407,11 @@ defineExpose({ open });
     border-radius: 10px;
     padding: 10px 12px;
     background: #fff;
+  }
+
+  .bot-row.disabled {
+    background: #f9fafb;
+    opacity: 0.78;
   }
 
   .bot-row-head,

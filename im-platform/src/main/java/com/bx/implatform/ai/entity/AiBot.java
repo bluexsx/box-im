@@ -18,6 +18,16 @@ public class AiBot {
 
     private String code;
 
+    /**
+     * role(默认协作角色) | provider(服务商直连对话模型)
+     */
+    private String botType;
+
+    /**
+     * 绑定的服务商 code；空串表示跟随默认服务商
+     */
+    private String providerCode;
+
     private String name;
 
     private String badge;

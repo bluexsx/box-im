@@ -1,13 +1,16 @@
 package com.bx.implatform.ai.service;
 
+import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.bx.implatform.ai.entity.AiBot;
 import com.bx.implatform.ai.entity.AiConfig;
 import com.bx.implatform.ai.entity.AiKnowledge;
+import com.bx.implatform.ai.entity.AiProvider;
 import com.bx.implatform.ai.mapper.AiBotMapper;
 import com.bx.implatform.ai.mapper.AiConfigMapper;
 import com.bx.implatform.ai.mapper.AiKnowledgeMapper;
+import com.bx.implatform.ai.mapper.AiProviderMapper;
 import com.bx.implatform.entity.Group;
 import com.bx.implatform.entity.GroupMember;
 import com.bx.implatform.entity.User;
@@ -26,7 +29,7 @@ import java.util.*;
 import java.util.stream.Collectors;
 
 /**
- * 启动时幂等建表并初始化默认 AI 配置、4 位多角色 AI 机器人系统用户与示例知识库。
+ * 启动时幂等建表/升级字段、初始化多服务商配置、专属直连对话 AI 及 4 位协作角色，并自动平滑迁移旧版配置。
  */
 @Slf4j
 @Component
@@ -38,6 +41,7 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
     private final JdbcTemplate jdbcTemplate;
     private final AiConfigMapper aiConfigMapper;
     private final AiBotMapper aiBotMapper;
+    private final AiProviderMapper aiProviderMapper;
     private final AiKnowledgeMapper aiKnowledgeMapper;
     private final UserMapper userMapper;
     private final GroupMapper groupMapper;
@@ -47,25 +51,27 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
     @Override
     public void run(ApplicationArguments args) {
         try {
-            ensureTables();
+            ensureTablesAndColumns();
             ensureDefaultConfig();
-            ensureDefaultBots();
-            ensureExistingGroupsHaveDefaultBots();
+            ensureDefaultRoleBots();
+            ensureDefaultProvidersAndMigrateLegacy();
+            ensureProviderDirectBots();
+            ensureExistingGroupsHaveAutoJoinBots();
             ensureDefaultKnowledge();
-            log.info("Box-IM AI-bot 模块初始化完成");
+            log.info("Box-IM AI-bot 多服务商模块初始化完成");
         } catch (Exception e) {
             log.error("Box-IM AI-bot 模块初始化失败", e);
         }
     }
 
-    private void ensureTables() {
+    private void ensureTablesAndColumns() {
         jdbcTemplate.execute("""
             CREATE TABLE IF NOT EXISTS `im_ai_config` (
                 `id` BIGINT NOT NULL PRIMARY KEY,
                 `mode` VARCHAR(16) NOT NULL DEFAULT 'mock',
-                `base_url` VARCHAR(255) NOT NULL DEFAULT 'https://api.openai.com/v1',
+                `base_url` VARCHAR(255) NOT NULL DEFAULT 'https://api.deepseek.com/v1',
                 `api_key` VARCHAR(512) NOT NULL DEFAULT '',
-                `model` VARCHAR(128) NOT NULL DEFAULT 'gpt-4o-mini',
+                `model` VARCHAR(128) NOT NULL DEFAULT 'deepseek-chat',
                 `temperature` DOUBLE NOT NULL DEFAULT 0.4,
                 `context_window` INT NOT NULL DEFAULT 20,
                 `auto_join_new_group` TINYINT(1) NOT NULL DEFAULT 1,
@@ -77,18 +83,49 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
             CREATE TABLE IF NOT EXISTS `im_ai_bot` (
                 `id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
                 `user_id` BIGINT NOT NULL,
-                `code` VARCHAR(32) NOT NULL,
+                `code` VARCHAR(64) NOT NULL,
+                `bot_type` VARCHAR(16) NOT NULL DEFAULT 'role',
+                `provider_code` VARCHAR(64) NOT NULL DEFAULT '',
                 `name` VARCHAR(64) NOT NULL,
                 `badge` VARCHAR(64) NOT NULL DEFAULT '',
                 `description` VARCHAR(512) NOT NULL DEFAULT '',
                 `system_prompt` TEXT NOT NULL,
                 `trigger_keywords` VARCHAR(255) NOT NULL DEFAULT '',
                 `enabled` TINYINT(1) NOT NULL DEFAULT 1,
-                `auto_join` TINYINT(1) NOT NULL DEFAULT 0,
+                `auto_join` TINYINT(1) NOT NULL DEFAULT 1,
                 `sort_order` INT NOT NULL DEFAULT 0,
                 `updated_time` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                 UNIQUE KEY `uk_ai_bot_code` (`code`),
                 UNIQUE KEY `uk_ai_bot_user_id` (`user_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """);
+
+        // 幂等为存量 im_ai_bot 表补充列
+        ensureColumn("im_ai_bot", "bot_type", "ALTER TABLE `im_ai_bot` ADD COLUMN `bot_type` VARCHAR(16) NOT NULL DEFAULT 'role' AFTER `code`");
+        ensureColumn("im_ai_bot", "provider_code", "ALTER TABLE `im_ai_bot` ADD COLUMN `provider_code` VARCHAR(64) NOT NULL DEFAULT '' AFTER `bot_type`");
+        try {
+            jdbcTemplate.execute("ALTER TABLE `im_ai_bot` MODIFY COLUMN `code` VARCHAR(64) NOT NULL");
+        } catch (Exception ignored) {
+        }
+
+        jdbcTemplate.execute("""
+            CREATE TABLE IF NOT EXISTS `im_ai_provider` (
+                `id` BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                `code` VARCHAR(64) NOT NULL,
+                `name` VARCHAR(64) NOT NULL,
+                `base_url` VARCHAR(255) NOT NULL,
+                `api_key` VARCHAR(512) NOT NULL DEFAULT '',
+                `model` VARCHAR(128) NOT NULL,
+                `temperature` DOUBLE NOT NULL DEFAULT 0.4,
+                `enabled` TINYINT(1) NOT NULL DEFAULT 0,
+                `is_default` TINYINT(1) NOT NULL DEFAULT 0,
+                `bot_user_id` BIGINT DEFAULT NULL,
+                `last_test_ok` TINYINT(1) DEFAULT NULL,
+                `last_test_msg` VARCHAR(512) NOT NULL DEFAULT '',
+                `last_test_time` DATETIME DEFAULT NULL,
+                `sort_order` INT NOT NULL DEFAULT 0,
+                `updated_time` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY `uk_ai_provider_code` (`code`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """);
 
@@ -125,6 +162,18 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
             """);
     }
 
+    private void ensureColumn(String tableName, String columnName, String alterSql) {
+        Integer cnt = jdbcTemplate.queryForObject(
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?",
+            Integer.class,
+            tableName,
+            columnName
+        );
+        if (cnt == null || cnt == 0) {
+            jdbcTemplate.execute(alterSql);
+        }
+    }
+
     private void ensureDefaultConfig() {
         if (aiConfigMapper.selectById(1L) == null) {
             AiConfig cfg = new AiConfig();
@@ -141,8 +190,8 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
         }
     }
 
-    private void ensureDefaultBots() {
-        createBotIfAbsent(
+    private void ensureDefaultRoleBots() {
+        createRoleBotIfAbsent(
             "general",
             "ai_general",
             "AI助手",
@@ -154,7 +203,7 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
             1
         );
 
-        createBotIfAbsent(
+        createRoleBotIfAbsent(
             "secretary",
             "ai_secretary",
             "AI纪要",
@@ -166,7 +215,7 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
             2
         );
 
-        createBotIfAbsent(
+        createRoleBotIfAbsent(
             "pm",
             "ai_pm",
             "AI产品",
@@ -178,7 +227,7 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
             3
         );
 
-        createBotIfAbsent(
+        createRoleBotIfAbsent(
             "dev",
             "ai_dev",
             "AI研发",
@@ -191,26 +240,169 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
         );
     }
 
-    /**
-     * 若已有群聊缺少默认自动进群的 AI 机器人（例如旧版仅拉入了 AI助手），自动补齐，确保打开群即可 @ 全部角色。
-     */
-    private void ensureExistingGroupsHaveDefaultBots() {
-        List<AiBot> allBots = aiBotMapper.selectList(null);
-        // 兼容旧版初始化数据：如果仅有 general 为 autoJoin=true 而其余 3 个均为 false，自动开启 4 位默认入群
-        boolean onlyGeneralAuto = allBots.size() >= 4
-            && allBots.stream().filter(b -> Boolean.TRUE.equals(b.getAutoJoin())).count() == 1
-            && allBots.stream().anyMatch(b -> "general".equals(b.getCode()) && Boolean.TRUE.equals(b.getAutoJoin()));
-        if (onlyGeneralAuto) {
-            for (AiBot b : allBots) {
-                if (!Boolean.TRUE.equals(b.getAutoJoin())) {
-                    b.setAutoJoin(true);
-                    b.setUpdatedTime(new Date());
-                    aiBotMapper.updateById(b);
-                }
+    private void createRoleBotIfAbsent(
+        String code,
+        String userName,
+        String nickName,
+        String badge,
+        String description,
+        String systemPrompt,
+        String triggerKeywords,
+        boolean autoJoin,
+        int sortOrder
+    ) {
+        LambdaQueryWrapper<AiBot> botQuery = Wrappers.lambdaQuery();
+        botQuery.eq(AiBot::getCode, code);
+        AiBot existing = aiBotMapper.selectOne(botQuery);
+        if (existing != null) {
+            if (StrUtil.isBlank(existing.getBotType())) {
+                existing.setBotType("role");
+                aiBotMapper.updateById(existing);
             }
-            log.info("已将 4 位内置 AI 角色升级为默认自动进群");
+            return;
         }
 
+        User botUser = ensureBotUser(userName, nickName, "[" + badge + "] " + description);
+
+        AiBot bot = new AiBot();
+        bot.setUserId(botUser.getId());
+        bot.setCode(code);
+        bot.setBotType("role");
+        bot.setProviderCode("");
+        bot.setName(nickName);
+        bot.setBadge(badge);
+        bot.setDescription(description);
+        bot.setSystemPrompt(systemPrompt);
+        bot.setTriggerKeywords(triggerKeywords);
+        bot.setEnabled(true);
+        bot.setAutoJoin(autoJoin);
+        bot.setSortOrder(sortOrder);
+        bot.setUpdatedTime(new Date());
+        aiBotMapper.insert(bot);
+    }
+
+    private void ensureDefaultProvidersAndMigrateLegacy() {
+        createProviderIfAbsent("deepseek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat", 10);
+        createProviderIfAbsent("qwen", "通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", 20);
+        createProviderIfAbsent("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-4-neon", 30);
+        createProviderIfAbsent("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini", 40);
+        createProviderIfAbsent("zhipu", "智谱GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-4-plus", 50);
+        createProviderIfAbsent("ollama", "Ollama", "http://127.0.0.1:11434/v1", "qwen2.5:7b", 60);
+
+        // 若尚无任何已启用服务商，但旧版 im_ai_config 里已配置真实大模型 Key，则自动平滑迁入对应服务商
+        List<AiProvider> all = aiProviderMapper.selectList(null);
+        boolean anyConfigured = all.stream().anyMatch(p -> Boolean.TRUE.equals(p.getEnabled()) || StrUtil.isNotBlank(p.getApiKey()));
+        AiConfig legacy = aiConfigMapper.selectById(1L);
+        if (!anyConfigured && legacy != null && "llm".equalsIgnoreCase(legacy.getMode()) && StrUtil.isNotBlank(legacy.getApiKey())) {
+            String targetCode = inferProviderCode(legacy.getBaseUrl(), legacy.getModel());
+            AiProvider matched = all.stream().filter(p -> targetCode.equals(p.getCode())).findFirst().orElse(null);
+            if (matched != null) {
+                matched.setBaseUrl(legacy.getBaseUrl());
+                matched.setApiKey(legacy.getApiKey());
+                matched.setModel(legacy.getModel());
+                matched.setTemperature(legacy.getTemperature() != null ? legacy.getTemperature() : 0.4);
+                matched.setEnabled(true);
+                matched.setIsDefault(true);
+                matched.setUpdatedTime(new Date());
+                aiProviderMapper.updateById(matched);
+                log.info("已将旧版 im_ai_config 中的 {}({}) 无损迁移至独立服务商 {}", matched.getName(), matched.getModel(), matched.getCode());
+            }
+        }
+    }
+
+    private String inferProviderCode(String baseUrl, String model) {
+        String u = StrUtil.blankToDefault(baseUrl, "").toLowerCase();
+        String m = StrUtil.blankToDefault(model, "").toLowerCase();
+        if (u.contains("deepseek") || m.contains("deepseek")) return "deepseek";
+        if (u.contains("dashscope") || m.contains("qwen")) return "qwen";
+        if (u.contains("googleapis") || m.contains("gemini")) return "gemini";
+        if (u.contains("bigmodel") || m.contains("glm")) return "zhipu";
+        if (u.contains("11434") || u.contains("localhost") || u.contains("127.0.0.1")) return "ollama";
+        return "openai";
+    }
+
+    private void createProviderIfAbsent(String code, String name, String baseUrl, String model, int sortOrder) {
+        LambdaQueryWrapper<AiProvider> q = Wrappers.lambdaQuery();
+        q.eq(AiProvider::getCode, code);
+        if (aiProviderMapper.selectOne(q) != null) {
+            return;
+        }
+        AiProvider p = new AiProvider();
+        p.setCode(code);
+        p.setName(name);
+        p.setBaseUrl(baseUrl);
+        p.setApiKey("");
+        p.setModel(model);
+        p.setTemperature(0.4);
+        p.setEnabled(false);
+        p.setIsDefault(false);
+        p.setLastTestMsg("");
+        p.setSortOrder(sortOrder);
+        p.setUpdatedTime(new Date());
+        aiProviderMapper.insert(p);
+    }
+
+    /**
+     * 确保每个服务商都有一个专属的直连对话 AI 机器人（im_user + im_ai_bot）。
+     */
+    private void ensureProviderDirectBots() {
+        List<AiProvider> providers = aiProviderMapper.selectList(null);
+        for (AiProvider p : providers) {
+            String botCode = "provider_" + p.getCode();
+            String userName = "ai_p_" + p.getCode();
+            LambdaQueryWrapper<AiBot> q = Wrappers.lambdaQuery();
+            q.eq(AiBot::getCode, botCode);
+            AiBot bot = aiBotMapper.selectOne(q);
+            boolean providerActive = Boolean.TRUE.equals(p.getEnabled());
+
+            if (bot == null) {
+                User botUser = ensureBotUser(userName, p.getName(), "[直连模型] " + p.getName() + " (" + p.getModel() + ")");
+                bot = new AiBot();
+                bot.setUserId(botUser.getId());
+                bot.setCode(botCode);
+                bot.setBotType("provider");
+                bot.setProviderCode(p.getCode());
+                bot.setName(p.getName());
+                bot.setBadge("直连模型");
+                bot.setDescription("直连 " + p.getName() + "（" + p.getModel() + "）直接对话，不经过其他厂商中转或模拟兜底。");
+                bot.setSystemPrompt("你是直连 " + p.getName() + " API 的群聊 AI 对话助手。请直接、准确、简洁地回应群成员的问题，充分利用群聊上下文提供有价值的帮助。");
+                bot.setTriggerKeywords(p.getName() + "," + p.getCode());
+                bot.setEnabled(providerActive);
+                bot.setAutoJoin(providerActive);
+                bot.setSortOrder(100 + (p.getSortOrder() != null ? p.getSortOrder() : 0));
+                bot.setUpdatedTime(new Date());
+                aiBotMapper.insert(bot);
+            }
+            if (!Objects.equals(p.getBotUserId(), bot.getUserId())) {
+                p.setBotUserId(bot.getUserId());
+                aiProviderMapper.updateById(p);
+            }
+        }
+    }
+
+    private User ensureBotUser(String userName, String nickName, String signature) {
+        LambdaQueryWrapper<User> userQuery = Wrappers.lambdaQuery();
+        userQuery.eq(User::getUserName, userName);
+        User botUser = userMapper.selectOne(userQuery);
+        if (botUser == null) {
+            botUser = new User();
+            botUser.setUserName(userName);
+            botUser.setNickName(nickName);
+            botUser.setHeadImage("");
+            botUser.setHeadImageThumb("");
+            botUser.setPassword(passwordEncoder.encode("BOT_" + UUID.randomUUID()));
+            botUser.setSex(0);
+            botUser.setIsBanned(false);
+            botUser.setReason("");
+            botUser.setType(USER_TYPE_AI_BOT);
+            botUser.setSignature(StrUtil.sub(signature, 0, 200));
+            botUser.setCreatedTime(new Date());
+            userMapper.insert(botUser);
+        }
+        return botUser;
+    }
+
+    private void ensureExistingGroupsHaveAutoJoinBots() {
         List<AiBot> autoBots = aiBotMapper.selectList(null).stream()
             .filter(b -> Boolean.TRUE.equals(b.getEnabled()) && Boolean.TRUE.equals(b.getAutoJoin()))
             .collect(Collectors.toList());
@@ -228,7 +420,6 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
             List<GroupMember> toAdd = new ArrayList<>();
             Date now = new Date();
             for (AiBot bot : autoBots) {
-                // 只补齐从未进过该群的机器人（如果用户主动移除过 quit=true 则尊重用户选择不强行拉回）
                 if (!byUserId.containsKey(bot.getUserId())) {
                     GroupMember gm = new GroupMember();
                     gm.setGroupId(group.getId());
@@ -244,61 +435,10 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
             }
             if (!toAdd.isEmpty()) {
                 groupMemberService.saveOrUpdateBatch(group.getId(), toAdd);
-                log.info("已为现有群聊 {} 补齐默认 AI 角色: {}", group.getId(),
+                log.info("已为现有群聊 {} 补齐 AI 成员: {}", group.getId(),
                     toAdd.stream().map(GroupMember::getUserNickName).collect(Collectors.joining(",")));
             }
         }
-    }
-
-    private void createBotIfAbsent(
-        String code,
-        String userName,
-        String nickName,
-        String badge,
-        String description,
-        String systemPrompt,
-        String triggerKeywords,
-        boolean autoJoin,
-        int sortOrder
-    ) {
-        LambdaQueryWrapper<AiBot> botQuery = Wrappers.lambdaQuery();
-        botQuery.eq(AiBot::getCode, code);
-        if (aiBotMapper.selectOne(botQuery) != null) {
-            return;
-        }
-
-        LambdaQueryWrapper<User> userQuery = Wrappers.lambdaQuery();
-        userQuery.eq(User::getUserName, userName);
-        User botUser = userMapper.selectOne(userQuery);
-        if (botUser == null) {
-            botUser = new User();
-            botUser.setUserName(userName);
-            botUser.setNickName(nickName);
-            botUser.setHeadImage("");
-            botUser.setHeadImageThumb("");
-            botUser.setPassword(passwordEncoder.encode("BOT_" + UUID.randomUUID()));
-            botUser.setSex(0);
-            botUser.setIsBanned(false);
-            botUser.setReason("");
-            botUser.setType(USER_TYPE_AI_BOT);
-            botUser.setSignature("[" + badge + "] " + description);
-            botUser.setCreatedTime(new Date());
-            userMapper.insert(botUser);
-        }
-
-        AiBot bot = new AiBot();
-        bot.setUserId(botUser.getId());
-        bot.setCode(code);
-        bot.setName(nickName);
-        bot.setBadge(badge);
-        bot.setDescription(description);
-        bot.setSystemPrompt(systemPrompt);
-        bot.setTriggerKeywords(triggerKeywords);
-        bot.setEnabled(true);
-        bot.setAutoJoin(autoJoin);
-        bot.setSortOrder(sortOrder);
-        bot.setUpdatedTime(new Date());
-        aiBotMapper.insert(bot);
     }
 
     private void ensureDefaultKnowledge() {
@@ -308,9 +448,9 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
         }
         Date now = new Date();
         insertKb(0L, "群聊 AI 助手协作指南", "团队指南", "AI,群聊,指令,角色,待办",
-            "1. 在群聊中输入 @ 即可从成员列表选择 @AI助手、@AI纪要、@AI产品、@AI研发。\n"
+            "1. 在群聊中输入 @ 即可选择直连大模型（如 @DeepSeek、@通义千问、@Gemini）或协作角色（@AI助手、@AI纪要、@AI产品、@AI研发）。\n"
                 + "2. 支持快捷指令：/总结（整理纪要并拆解待办）、/公告（汇总共识更新群公告）、/知识库（检索团队规范）。\n"
-                + "3. 点击群聊右上角「AI协作」可随时邀请/移出 AI 角色、管理群待办看板与维护知识库。", now);
+                + "3. 每条 AI 回复末尾都会附带真实 API 调用来源、HTTP 状态、耗时与 Token 消耗。", now);
         insertKb(0L, "接口幂等与超时治理规范", "研发规范", "幂等,超时,Redis,重试,接口",
             "1. 所有写交易与状态变更接口必须校验客户端传递的 Idempotency-Key。\n"
                 + "2. 外部依赖同步调用超时建议控制在 3000ms 内，长尾场景降级为 PENDING 异步轮询与定时补偿对账。\n"

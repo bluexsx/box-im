@@ -6,6 +6,8 @@ import lombok.Data;
 public class AiConfigTestVO {
     private Boolean ok;
     private String mode;
+    private String providerCode;
+    private String providerName;
     private Integer statusCode;
     private Long latencyMs;
     private String requestModel;

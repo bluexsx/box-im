@@ -7,6 +7,8 @@ import type {
   AiConfigVO,
   AiKnowledgeDTO,
   AiKnowledgeVO,
+  AiProviderSaveDTO,
+  AiProviderVO,
   AiTaskDTO,
   AiTaskVO
 } from './types';
@@ -27,6 +29,39 @@ export const updateAiConfig = (data: AiConfigUpdateDTO) =>
 export const testAiConfig = (data?: AiConfigUpdateDTO) =>
   request<AiConfigTestVO>({
     url: '/ai/config/test',
+    method: 'post',
+    data: data || {}
+  });
+
+export const listAiProviders = () =>
+  request<AiProviderVO[]>({
+    url: '/ai/providers',
+    method: 'get'
+  });
+
+export const createAiProvider = (data: AiProviderSaveDTO) =>
+  request<AiProviderVO>({
+    url: '/ai/providers',
+    method: 'post',
+    data
+  });
+
+export const updateAiProvider = (id: number, data: AiProviderSaveDTO) =>
+  request<AiProviderVO>({
+    url: `/ai/providers/${id}`,
+    method: 'put',
+    data
+  });
+
+export const deleteAiProvider = (id: number) =>
+  request<void>({
+    url: `/ai/providers/${id}`,
+    method: 'delete'
+  });
+
+export const testAiProvider = (id: number, data?: AiProviderSaveDTO) =>
+  request<AiConfigTestVO>({
+    url: `/ai/providers/${id}/test`,
     method: 'post',
     data: data || {}
   });
