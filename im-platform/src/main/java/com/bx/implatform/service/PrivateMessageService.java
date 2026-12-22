@@ -20,6 +20,16 @@ public interface PrivateMessageService extends IService<PrivateMessage> {
      */
     PrivateMessageVO sendMessage(PrivateMessageDTO dto);
 
+    /**
+     * AI 机器人发送 1 对 1 私聊文本消息
+     */
+    PrivateMessageVO sendBotPrivateMessage(Long botUserId, Long recvUserId, String content);
+
+    /**
+     * AI 机器人发送私聊提示消息（如开启新对话上下文分割线）
+     */
+    PrivateMessageVO sendBotPrivateTip(Long botUserId, Long recvUserId, String tipText);
+
 
     /**
      * 撤回消息

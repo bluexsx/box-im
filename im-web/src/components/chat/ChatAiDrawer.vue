@@ -34,6 +34,9 @@
                   <el-tag size="small" :type="bot.providerReady ? 'success' : 'info'" effect="light">
                     {{ bot.providerModel }}
                   </el-tag>
+                  <el-tag v-if="bot.enabled" size="small" type="info" effect="plain">
+                    思考:{{ formatThinkingEffort(bot.providerThinkingEffort) }} · 上下文:{{ formatContextWindow(bot.providerContextWindow) }}
+                  </el-tag>
                 </div>
                 <el-switch
                   v-if="bot.enabled"
@@ -43,10 +46,18 @@
                 <el-button v-else link type="primary" size="small" @click="goAiSetting">去配置启用</el-button>
               </div>
               <div class="bot-row-desc">
-                {{ bot.providerReady ? `直连 ${bot.providerName} API（${bot.providerModel}），可直接 @${bot.name} 对话` : '尚未在设置页配置 API Key 或未启用' }}
+                {{ bot.providerReady ? `直连 ${bot.providerName} API（${bot.providerModel}），可群内 @${bot.name} 或 1 对 1 单独私聊` : '尚未在设置页配置 API Key 或未启用' }}
               </div>
-              <div v-if="bot.inGroup && bot.enabled" class="bot-row-footer">
-                <el-button type="primary" plain size="small" @click="onQuickAt(bot)">在群里 @{{ bot.name }}</el-button>
+              <div v-if="bot.enabled" class="bot-row-footer">
+                <el-button v-if="bot.inGroup" type="primary" plain size="small" @click="onQuickAt(bot)">在群里 @{{ bot.name }}</el-button>
+                <el-button
+                  type="success"
+                  plain
+                  size="small"
+                  :loading="startingChatBotId === bot.id"
+                  @click="onStartPrivate(bot)">
+                  单独私聊
+                </el-button>
               </div>
             </div>
           </div>
@@ -70,8 +81,16 @@
                   @change="(val: string | number | boolean) => onToggleBot(bot, Boolean(val))" />
               </div>
               <div class="bot-row-desc">{{ bot.description }}</div>
-              <div v-if="bot.inGroup" class="bot-row-footer">
-                <el-button type="primary" plain size="small" @click="onQuickAt(bot)">在群里 @{{ bot.name }}</el-button>
+              <div v-if="bot.enabled" class="bot-row-footer">
+                <el-button v-if="bot.inGroup" type="primary" plain size="small" @click="onQuickAt(bot)">在群里 @{{ bot.name }}</el-button>
+                <el-button
+                  type="success"
+                  plain
+                  size="small"
+                  :loading="startingChatBotId === bot.id"
+                  @click="onStartPrivate(bot)">
+                  单独私聊
+                </el-button>
               </div>
             </div>
           </div>
@@ -188,6 +207,7 @@ import {
   updateAiTask
 } from '@/api/ai';
 import type { AiBotVO, AiConfigVO, AiKnowledgeVO, AiTaskVO } from '@/api/ai/types';
+import { formatContextWindow, formatThinkingEffort, openAiPrivateChat } from '@/utils/aiChat';
 
 const props = defineProps<{
   groupId: number;
@@ -204,6 +224,7 @@ const loading = ref(false);
 const activeTab = ref('bots');
 const togglingBotId = ref<number | null>(null);
 const joiningAll = ref(false);
+const startingChatBotId = ref<number | null>(null);
 
 const aiConfig = ref<AiConfigVO | null>(null);
 const bots = ref<AiBotVO[]>([]);
@@ -293,6 +314,16 @@ const onQuickAt = (bot: AiBotVO) => {
   setTimeout(() => {
     emit('atBot', { userId: bot.userId, showNickName: bot.name });
   }, 80);
+};
+
+const onStartPrivate = async (bot: AiBotVO) => {
+  startingChatBotId.value = bot.id;
+  try {
+    visible.value = false;
+    await openAiPrivateChat(bot.id, router);
+  } finally {
+    startingChatBotId.value = null;
+  }
 };
 
 const onCreateTask = async () => {
@@ -454,6 +485,10 @@ defineExpose({ open });
 
   .bot-row-footer {
     margin-top: 8px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
   .quick-form {

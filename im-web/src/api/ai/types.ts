@@ -30,6 +30,8 @@ export interface AiProviderVO {
   hasApiKey: boolean;
   model: string;
   temperature: number;
+  thinkingEffort: '' | 'off' | 'low' | 'medium' | 'high';
+  contextWindow: number;
   enabled: boolean;
   ready: boolean;
   isDefault: boolean;
@@ -50,6 +52,8 @@ export interface AiProviderSaveDTO {
   clearApiKey?: boolean;
   model?: string;
   temperature?: number;
+  thinkingEffort?: '' | 'off' | 'low' | 'medium' | 'high';
+  contextWindow?: number;
   enabled?: boolean;
   isDefault?: boolean;
 }
@@ -63,6 +67,9 @@ export interface AiConfigTestVO {
   latencyMs?: number;
   requestModel?: string;
   returnedModel?: string;
+  thinkingEffort?: string;
+  thinkingFallback?: boolean;
+  reasoningTokens?: number;
   totalTokens?: number;
   replyPreview?: string;
   errorMessage?: string;
@@ -74,8 +81,11 @@ export interface AiBotVO {
   code: string;
   botType: 'role' | 'provider';
   providerCode: string;
+  providerId?: number | null;
   providerName: string;
   providerModel: string;
+  providerThinkingEffort: '' | 'off' | 'low' | 'medium' | 'high';
+  providerContextWindow: number;
   providerReady: boolean;
   name: string;
   badge: string;

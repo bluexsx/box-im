@@ -1,4 +1,5 @@
 import request from '@/utils/request';
+import type { FriendVO } from '@/api/friend/types';
 import type {
   AiBotUpdateDTO,
   AiBotVO,
@@ -90,6 +91,18 @@ export const toggleGroupAiBot = (groupId: number, botId: number, joined: boolean
 export const joinAllGroupAiBots = (groupId: number) =>
   request<AiBotVO[]>({
     url: `/ai/group/${groupId}/join-all-bots`,
+    method: 'post'
+  });
+
+export const startAiPrivateChat = (botId: number) =>
+  request<FriendVO>({
+    url: `/ai/bots/${botId}/start-chat`,
+    method: 'post'
+  });
+
+export const resetAiPrivateContext = (botUserId: number) =>
+  request<void>({
+    url: `/ai/private/${botUserId}/reset`,
     method: 'post'
   });
 

@@ -170,13 +170,13 @@ public class AiGroupOrchestrator {
             if (group == null || Boolean.TRUE.equals(group.getDissolve())) {
                 return;
             }
-            AiConfig cfg = workspaceService.getRawConfig();
-            int window = cfg.getContextWindow() != null ? cfg.getContextWindow() : 20;
-
             for (AiBot bot : bots) {
                 try {
-                    List<GroupMessage> history = loadRecentTextMessages(groupId, window);
-                    String reply = llmClient.generateReply(group, bot, triggerMessage, history);
+                    int window = workspaceService.resolveContextWindowForBot(bot);
+                    List<GroupMessage> history = window > 0
+                        ? loadRecentContextMessages(groupId, window, triggerMessage.getId())
+                        : Collections.emptyList();
+                    String reply = llmClient.generateReply(group, bot, triggerMessage, history, window);
                     if (StrUtil.isNotBlank(reply)) {
                         String finalContent = reply.length() > 6000 ? reply.substring(0, 5990) + "\n...(已截断)" : reply;
                         groupMessageService.sendBotMessage(
@@ -200,13 +200,24 @@ public class AiGroupOrchestrator {
         }
     }
 
-    private List<GroupMessage> loadRecentTextMessages(Long groupId, int limit) {
+    private List<GroupMessage> loadRecentContextMessages(Long groupId, int limit, Long excludeTriggerId) {
+        int safeLimit = Math.max(0, Math.min(100, limit));
+        if (safeLimit == 0) {
+            return Collections.emptyList();
+        }
         LambdaQueryWrapper<GroupMessage> wrapper = Wrappers.lambdaQuery();
         wrapper.eq(GroupMessage::getGroupId, groupId)
-            .eq(GroupMessage::getType, MessageType.TEXT.code())
-            .ne(GroupMessage::getStatus, MessageStatus.RECALL.code())
-            .orderByDesc(GroupMessage::getId)
-            .last("limit " + Math.max(4, Math.min(50, limit)));
+            .in(GroupMessage::getType, List.of(
+                MessageType.TEXT.code(),
+                MessageType.IMAGE.code(),
+                MessageType.FILE.code()
+            ))
+            .ne(GroupMessage::getStatus, MessageStatus.RECALL.code());
+        if (excludeTriggerId != null) {
+            wrapper.lt(GroupMessage::getId, excludeTriggerId);
+        }
+        wrapper.orderByDesc(GroupMessage::getId)
+            .last("limit " + safeLimit);
         List<GroupMessage> list = groupMessageMapper.selectList(wrapper);
         Collections.reverse(list);
         return list;

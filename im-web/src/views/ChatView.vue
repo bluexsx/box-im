@@ -24,6 +24,9 @@
             {{ formatMenuCount(item.count) }}
           </span>
         </div>
+        <el-button class="ai-chat-entry-btn" type="primary" link size="small" :icon="Cpu" @click="openAiChatPicker">
+          AI 私聊
+        </el-button>
       </div>
       <VirtualScroller class="scroll-box" :items="showConversations">
         <template #default="{ item }">
@@ -44,6 +47,69 @@
     <AddFriend :dialog-visible="showAddFriend" @close="onCloseAddFriend" />
     <GroupMemberInvite ref="groupMemberInviteRef" @success="onCreateGroupSuccess" />
     <RightMenu ref="rightMenuRef" @select="onSelectMenu" />
+    <el-dialog v-model="aiPickerVisible" title="选择 AI 开启 1 对 1 单独私聊" width="540px" destroy-on-close>
+      <div v-loading="aiPickerLoading" class="ai-picker-body">
+        <div class="ai-picker-tip">
+          私聊中无需 @，直接发送消息即可连续对话；支持输入 <code>/new</code> 或点聊天框右上角「新对话」清空上下文。
+        </div>
+        <div class="ai-picker-group-title">直连大模型 AI（各服务商独立直连）</div>
+        <div class="ai-picker-list">
+          <div v-for="bot in pickerProviderBots" :key="bot.id" class="ai-picker-item" :class="{ disabled: !bot.enabled }">
+            <div class="ai-picker-info">
+              <div class="ai-picker-name">
+                <strong>{{ bot.name }}</strong>
+                <el-tag size="small" :type="bot.providerReady ? 'success' : 'info'" effect="light">{{ bot.providerModel }}</el-tag>
+                <el-tag v-if="bot.enabled" size="small" type="info" effect="plain">
+                  思考:{{ formatThinkingEffort(bot.providerThinkingEffort) }} · 上下文:{{ formatContextWindow(bot.providerContextWindow) }}
+                </el-tag>
+              </div>
+              <div class="ai-picker-desc">
+                {{ bot.providerReady ? `直连 ${bot.providerName} API，独立上下文对话` : '未配置 API Key 或未启用' }}
+              </div>
+            </div>
+            <el-button
+              v-if="bot.enabled"
+              type="primary"
+              size="small"
+              :loading="startingPickerBotId === bot.id"
+              @click="onPickAiForChat(bot)">
+              开始私聊
+            </el-button>
+            <el-button v-else link type="primary" size="small" @click="goAiSettingFromPicker">去配置</el-button>
+          </div>
+        </div>
+
+        <div class="ai-picker-group-title" style="margin-top: 14px">默认协作角色 AI</div>
+        <div class="ai-picker-list">
+          <div v-for="bot in pickerRoleBots" :key="bot.id" class="ai-picker-item" :class="{ disabled: !bot.enabled }">
+            <div class="ai-picker-info">
+              <div class="ai-picker-name">
+                <strong>{{ bot.name }}</strong>
+                <el-tag size="small" effect="plain">{{ bot.badge }}</el-tag>
+                <el-tag size="small" :type="bot.providerReady ? 'success' : 'warning'" effect="light">
+                  {{ bot.providerName }} · {{ bot.providerModel }}
+                </el-tag>
+              </div>
+              <div class="ai-picker-desc">{{ bot.description }}</div>
+            </div>
+            <el-button
+              v-if="bot.enabled"
+              type="primary"
+              plain
+              size="small"
+              :loading="startingPickerBotId === bot.id"
+              @click="onPickAiForChat(bot)">
+              开始私聊
+            </el-button>
+            <el-tag v-else size="small" type="info">已停用</el-tag>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <el-button link type="primary" @click="goAiSettingFromPicker">前往设置更多模型 / Thinking Effort / 上下文</el-button>
+        <el-button @click="aiPickerVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
   </el-container>
 </template>
 
@@ -52,7 +118,7 @@ import { computed, inject, ref, type Ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { storeToRefs } from 'pinia';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Plus, Search, Loading } from '@element-plus/icons-vue';
+import { Cpu, Plus, Search, Loading } from '@element-plus/icons-vue';
 import ResizableAside from '@/components/common/ResizableAside.vue';
 import VirtualScroller from '@/components/common/VirtualScroller.vue';
 import RightMenu, { type RightMenuItem } from '@/components/common/RightMenu.vue';
@@ -60,6 +126,9 @@ import ChatItem from '@/components/chat/ChatItem.vue';
 import ChatBox from '@/components/chat/ChatBox.vue';
 import AddFriend from '@/components/friend/AddFriend.vue';
 import GroupMemberInvite from '@/components/group/GroupMemberInvite.vue';
+import { listAiBots } from '@/api/ai';
+import type { AiBotVO } from '@/api/ai/types';
+import { formatContextWindow, formatThinkingEffort, openAiPrivateChat } from '@/utils/aiChat';
 import { setFriendDnd, setFriendTop } from '@/api/friend';
 import { setGroupDnd, setGroupTop } from '@/api/group';
 import type { GroupVO } from '@/api/group/types';
@@ -97,6 +166,12 @@ const frozenFilter = ref<FrozenFilter>();
 const showAddFriend = ref(false);
 const rightMenuRef = ref<InstanceType<typeof RightMenu>>();
 const groupMemberInviteRef = ref<InstanceType<typeof GroupMemberInvite>>();
+const aiPickerVisible = ref(false);
+const aiPickerLoading = ref(false);
+const pickerBots = ref<AiBotVO[]>([]);
+const startingPickerBotId = ref<number | null>(null);
+const pickerProviderBots = computed(() => pickerBots.value.filter((b) => b.botType === 'provider'));
+const pickerRoleBots = computed(() => pickerBots.value.filter((b) => b.botType !== 'provider'));
 
 const activeConv = computed(() => activeConversation.value);
 const isPrivate = (conv: Conversation) => conv.type == CONVERSATION_TYPE.PRIVATE;
@@ -207,6 +282,7 @@ const menuItems = computed((): MenuItem[] => {
 
 const addMenuItems = computed((): RightMenuItem[] => {
   return [
+    { key: 'AI_PRIVATE_CHAT', name: '与 AI 私聊' },
     { key: 'ADD_FRIEND', name: '添加好友' },
     { key: 'CREATE_GROUP', name: '发起群聊' }
   ];
@@ -236,8 +312,35 @@ const onClickAddMenu = (e: MouseEvent) => {
   rightMenuRef.value?.open({ x: e.x, y: e.y }, addMenuItems.value);
 };
 
+const openAiChatPicker = async () => {
+  aiPickerVisible.value = true;
+  aiPickerLoading.value = true;
+  try {
+    pickerBots.value = await listAiBots();
+  } finally {
+    aiPickerLoading.value = false;
+  }
+};
+
+const onPickAiForChat = async (bot: AiBotVO) => {
+  startingPickerBotId.value = bot.id;
+  try {
+    await openAiPrivateChat(bot.id, router);
+    aiPickerVisible.value = false;
+  } finally {
+    startingPickerBotId.value = null;
+  }
+};
+
+const goAiSettingFromPicker = () => {
+  aiPickerVisible.value = false;
+  void router.push({ path: '/home/setting', query: { tab: '3' } });
+};
+
 const onSelectMenu = (item: RightMenuItem) => {
-  if (item.key === 'ADD_FRIEND') {
+  if (item.key === 'AI_PRIVATE_CHAT') {
+    void openAiChatPicker();
+  } else if (item.key === 'ADD_FRIEND') {
     showAddFriend.value = true;
   } else if (item.key === 'CREATE_GROUP') {
     groupMemberInviteRef.value?.openCreate();
@@ -394,9 +497,15 @@ const doSetGroupTop = async (conv: Conversation, groupId: number, isTop: boolean
   .chat-filter-bar {
     display: flex;
     align-items: center;
-    gap: 20px;
-    padding: 0 16px 10px;
+    gap: 14px;
+    padding: 0 12px 10px 16px;
     border-bottom: 1px solid rgba(0, 0, 0, 0.04);
+
+    .ai-chat-entry-btn {
+      margin-left: auto;
+      padding: 0 2px;
+      font-size: 12px;
+    }
 
     .filter-item {
       position: relative;
@@ -498,6 +607,76 @@ const doSetGroupTop = async (conv: Conversation, groupId: number, isTop: boolean
     flex: 1;
     min-width: 0;
     height: 100%;
+  }
+}
+
+.ai-picker-body {
+  max-height: 460px;
+  overflow-y: auto;
+
+  .ai-picker-tip {
+    font-size: 12px;
+    color: #4b5563;
+    background: #f8fafc;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    padding: 8px 10px;
+    margin-bottom: 12px;
+
+    code {
+      background: #e5e7eb;
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+  }
+
+  .ai-picker-group-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #6b7280;
+    margin-bottom: 8px;
+  }
+
+  .ai-picker-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .ai-picker-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border: 1px solid #e5e7eb;
+    border-radius: 10px;
+    background: #fff;
+
+    &.disabled {
+      background: #f9fafb;
+      opacity: 0.72;
+    }
+
+    .ai-picker-info {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .ai-picker-name {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 13.5px;
+      color: #111827;
+    }
+
+    .ai-picker-desc {
+      margin-top: 4px;
+      font-size: 12px;
+      color: #6b7280;
+    }
   }
 }
 </style>

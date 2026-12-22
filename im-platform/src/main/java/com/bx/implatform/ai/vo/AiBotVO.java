@@ -9,8 +9,11 @@ public class AiBotVO {
     private String code;
     private String botType;
     private String providerCode;
+    private Long providerId;
     private String providerName;
     private String providerModel;
+    private String providerThinkingEffort;
+    private Integer providerContextWindow;
     private Boolean providerReady;
     private String name;
     private String badge;

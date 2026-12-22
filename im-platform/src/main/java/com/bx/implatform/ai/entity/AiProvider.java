@@ -26,6 +26,16 @@ public class AiProvider {
 
     private Double temperature;
 
+    /**
+     * 思考强度：""(默认不传) / off / low / medium / high
+     */
+    private String thinkingEffort;
+
+    /**
+     * 独立上下文历史消息条数（0-100，0表示仅当前单轮）
+     */
+    private Integer contextWindow;
+
     private Boolean enabled;
 
     private Boolean isDefault;

@@ -13,6 +13,7 @@ import com.bx.implatform.result.Result;
 import com.bx.implatform.result.ResultUtils;
 import com.bx.implatform.session.SessionContext;
 import com.bx.implatform.session.UserSession;
+import com.bx.implatform.vo.FriendVO;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
@@ -107,6 +108,19 @@ public class AiBotController {
     @Operation(summary = "一键将全部启用的 AI（含直连模型与协作角色）拉入群聊")
     public Result<List<AiBotVO>> joinAllBots(@PathVariable Long groupId) {
         return ResultUtils.success(workspaceService.joinAllEnabledBots(groupId));
+    }
+
+    @PostMapping("/bots/{botId}/start-chat")
+    @Operation(summary = "一键开启与指定 AI（直连大模型或协作角色）的 1 对 1 私聊")
+    public Result<FriendVO> startPrivateChat(@PathVariable Long botId) {
+        return ResultUtils.success(workspaceService.startPrivateChatWithBot(botId));
+    }
+
+    @PostMapping("/private/{botUserId}/reset")
+    @Operation(summary = "清空与指定 AI 私聊的当前上下文，开启新对话")
+    public Result<Void> resetPrivateContext(@PathVariable Long botUserId) {
+        workspaceService.resetPrivateContext(botUserId);
+        return ResultUtils.success();
     }
 
     // ==================== 群待办与知识库 ====================

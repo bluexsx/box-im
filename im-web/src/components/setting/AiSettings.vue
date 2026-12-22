@@ -34,6 +34,10 @@
 
           <div class="provider-meta">
             <div><span class="meta-k">模型：</span><code>{{ p.model }}</code></div>
+            <div class="meta-inline">
+              <span><span class="meta-k">思考强度：</span><el-tag size="small" effect="plain" type="info">{{ formatThinkingEffort(p.thinkingEffort) }}</el-tag></span>
+              <span><span class="meta-k">上下文：</span><el-tag size="small" effect="plain" type="info">{{ formatContextWindow(p.contextWindow) }}</el-tag></span>
+            </div>
             <div class="ellipsis" :title="p.baseUrl"><span class="meta-k">接口：</span>{{ p.baseUrl }}</div>
             <div>
               <span class="meta-k">密钥：</span>
@@ -49,6 +53,14 @@
           <div class="provider-actions">
             <el-button size="small" type="primary" plain @click="openEditProvider(p)">配置</el-button>
             <el-button size="small" type="success" plain :loading="testingProviderId === p.id" @click="onQuickTestProvider(p)">测试连通</el-button>
+            <el-button
+              v-if="p.enabled && p.botId"
+              size="small"
+              type="primary"
+              :loading="startingChatBotId === p.botId"
+              @click="onStartPrivateChat(p.botId)">
+              单独私聊
+            </el-button>
             <el-button v-if="!p.isDefault && p.ready" size="small" plain @click="onSetDefaultProvider(p)">设为默认</el-button>
             <el-button v-if="!p.builtin" size="small" type="danger" link @click="onDeleteProvider(p)">删除</el-button>
           </div>
@@ -77,8 +89,8 @@
           </el-radio-group>
         </div>
         <div class="global-item">
-          <span>上下文条数：</span>
-          <el-input-number v-model="globalForm.contextWindow" :min="4" :max="50" size="small" controls-position="right" @change="onSaveGlobal" />
+          <span>默认兜底上下文条数：</span>
+          <el-input-number v-model="globalForm.contextWindow" :min="0" :max="100" size="small" controls-position="right" @change="onSaveGlobal" />
         </div>
         <div class="global-item">
           <span>建群自动入群：</span>
@@ -98,6 +110,15 @@
             </div>
             <div class="bot-actions">
               <el-switch v-model="bot.enabled" size="small" @change="onToggleBotEnabled(bot)" />
+              <el-button
+                v-if="bot.enabled"
+                link
+                type="success"
+                size="small"
+                :loading="startingChatBotId === bot.id"
+                @click="onStartPrivateChat(bot.id)">
+                私聊
+              </el-button>
               <el-button link type="primary" size="small" @click="openEditBot(bot)">编辑</el-button>
             </div>
           </div>
@@ -169,6 +190,18 @@
         <el-form-item label="模型名称">
           <el-input v-model="providerForm.model" placeholder="例如 deepseek-chat / qwen-plus / gemini-4-neon" />
         </el-form-item>
+        <el-form-item label="思考强度">
+          <el-select v-model="providerForm.thinkingEffort" style="width: 100%">
+            <el-option v-for="opt in THINKING_EFFORT_OPTIONS" :key="opt.value" :value="opt.value" :label="opt.label" />
+          </el-select>
+          <div class="form-tip-block">
+            Thinking Effort 自动适配 OpenAI/Gemini（<code>reasoning_effort</code>）、通义千问（<code>enable_thinking</code>）、DeepSeek/智谱（<code>thinking</code>）；不支持的模型将自动回退默认并在回执提示。
+          </div>
+        </el-form-item>
+        <el-form-item label="上下文条数">
+          <el-input-number v-model="providerForm.contextWindow" :min="0" :max="100" :step="2" />
+          <span class="form-tip">群聊/私聊每次携带的历史消息条数（默认 20，填 0 表示单轮无记忆）</span>
+        </el-form-item>
         <el-form-item label="采样温度">
           <el-input-number v-model="providerForm.temperature" :min="0" :max="1.5" :step="0.1" :precision="1" />
         </el-form-item>
@@ -186,7 +219,7 @@
             show-icon
             :closable="false"
             :title="dialogTestResult.ok
-              ? `实测成功（HTTP ${dialogTestResult.statusCode} · ${dialogTestResult.latencyMs}ms · 返回模型 ${dialogTestResult.returnedModel || dialogTestResult.requestModel} · ${dialogTestResult.totalTokens ?? 0} tokens）`
+              ? `实测成功（HTTP ${dialogTestResult.statusCode} · ${dialogTestResult.latencyMs}ms · 返回模型 ${dialogTestResult.returnedModel || dialogTestResult.requestModel}${dialogTestResult.thinkingFallback ? ' · 思考参数已回退默认' : ''}${dialogTestResult.reasoningTokens ? ` · 思考 ${dialogTestResult.reasoningTokens} tokens` : ''} · 总计 ${dialogTestResult.totalTokens ?? 0} tokens）`
               : `实测失败（${dialogTestResult.latencyMs || 0}ms）`"
             :description="dialogTestResult.ok ? `模型回复：${dialogTestResult.replyPreview}` : dialogTestResult.errorMessage" />
         </el-form-item>
@@ -273,6 +306,7 @@
 
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue';
+import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Collection, Cpu, MagicStick } from '@element-plus/icons-vue';
 import {
@@ -290,7 +324,15 @@ import {
   updateAiProvider
 } from '@/api/ai';
 import type { AiBotVO, AiConfigTestVO, AiKnowledgeVO, AiProviderVO } from '@/api/ai/types';
+import {
+  formatContextWindow,
+  formatThinkingEffort,
+  openAiPrivateChat,
+  THINKING_EFFORT_OPTIONS,
+  type ThinkingEffortValue
+} from '@/utils/aiChat';
 
+const router = useRouter();
 const loading = ref(false);
 const providers = ref<AiProviderVO[]>([]);
 const bots = ref<AiBotVO[]>([]);
@@ -298,6 +340,7 @@ const knowledgeList = ref<AiKnowledgeVO[]>([]);
 
 const togglingProviderId = ref<number | null>(null);
 const testingProviderId = ref<number | null>(null);
+const startingChatBotId = ref<number | null>(null);
 
 const globalForm = reactive({
   mode: 'llm' as 'mock' | 'llm',
@@ -322,6 +365,8 @@ const providerForm = reactive({
   apiKey: '',
   model: '',
   temperature: 0.4,
+  thinkingEffort: '' as ThinkingEffortValue,
+  contextWindow: 20,
   enabled: true,
   isDefault: false
 });
@@ -384,6 +429,8 @@ const openNewProvider = () => {
   providerForm.apiKey = '';
   providerForm.model = '';
   providerForm.temperature = 0.4;
+  providerForm.thinkingEffort = '';
+  providerForm.contextWindow = globalForm.contextWindow ?? 20;
   providerForm.enabled = true;
   providerForm.isDefault = false;
   providerDialogVisible.value = true;
@@ -399,9 +446,20 @@ const openEditProvider = (p: AiProviderVO) => {
   providerForm.apiKey = '';
   providerForm.model = p.model;
   providerForm.temperature = p.temperature ?? 0.4;
+  providerForm.thinkingEffort = (p.thinkingEffort || '') as ThinkingEffortValue;
+  providerForm.contextWindow = p.contextWindow ?? 20;
   providerForm.enabled = p.enabled;
   providerForm.isDefault = p.isDefault;
   providerDialogVisible.value = true;
+};
+
+const onStartPrivateChat = async (botId: number) => {
+  startingChatBotId.value = botId;
+  try {
+    await openAiPrivateChat(botId, router);
+  } finally {
+    startingChatBotId.value = null;
+  }
 };
 
 const onTestInDialog = async () => {
@@ -413,7 +471,8 @@ const onTestInDialog = async () => {
       name: providerForm.name,
       baseUrl: providerForm.baseUrl,
       apiKey: providerForm.apiKey || undefined,
-      model: providerForm.model
+      model: providerForm.model,
+      thinkingEffort: providerForm.thinkingEffort
     });
     dialogTestResult.value = res;
     await refreshAll();
@@ -450,6 +509,8 @@ const onSaveProvider = async () => {
       apiKey: providerForm.apiKey || undefined,
       model: providerForm.model.trim(),
       temperature: providerForm.temperature,
+      thinkingEffort: providerForm.thinkingEffort,
+      contextWindow: providerForm.contextWindow,
       enabled: providerForm.enabled,
       isDefault: providerForm.isDefault
     };
@@ -683,6 +744,28 @@ defineExpose({ init });
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+
+    .meta-inline {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin: 2px 0;
+    }
+  }
+
+  .form-tip-block {
+    margin-top: 4px;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: #6b7280;
+
+    code {
+      background: #f1f5f9;
+      padding: 0 4px;
+      border-radius: 3px;
+      color: #1d4ed8;
     }
   }
 

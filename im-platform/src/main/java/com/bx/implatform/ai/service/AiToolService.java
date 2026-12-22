@@ -38,6 +38,18 @@ public class AiToolService {
         private JSONObject data;
     }
 
+    public JSONArray buildPrivateToolSchemas() {
+        JSONArray tools = new JSONArray();
+        tools.add(toolDef(
+            "search_knowledge_base",
+            "检索全团队共享知识库（研发规范、产品清单、操作流程、项目约定等）。",
+            paramsObj(new String[][]{
+                {"query", "string", "查询关键词，例如 '幂等 超时' 或 '需求评审'"}
+            }, new String[]{"query"})
+        ));
+        return tools;
+    }
+
     public JSONArray buildToolSchemas() {
         JSONArray tools = new JSONArray();
         tools.add(toolDef(

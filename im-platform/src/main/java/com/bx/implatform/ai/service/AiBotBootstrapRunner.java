@@ -117,6 +117,8 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
                 `api_key` VARCHAR(512) NOT NULL DEFAULT '',
                 `model` VARCHAR(128) NOT NULL,
                 `temperature` DOUBLE NOT NULL DEFAULT 0.4,
+                `thinking_effort` VARCHAR(16) NOT NULL DEFAULT '',
+                `context_window` INT NOT NULL DEFAULT 20,
                 `enabled` TINYINT(1) NOT NULL DEFAULT 0,
                 `is_default` TINYINT(1) NOT NULL DEFAULT 0,
                 `bot_user_id` BIGINT DEFAULT NULL,
@@ -128,6 +130,10 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
                 UNIQUE KEY `uk_ai_provider_code` (`code`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """);
+
+        // 幂等为存量 im_ai_provider 表补充 thinking_effort 与 context_window 列
+        ensureColumn("im_ai_provider", "thinking_effort", "ALTER TABLE `im_ai_provider` ADD COLUMN `thinking_effort` VARCHAR(16) NOT NULL DEFAULT '' AFTER `temperature`");
+        ensureColumn("im_ai_provider", "context_window", "ALTER TABLE `im_ai_provider` ADD COLUMN `context_window` INT NOT NULL DEFAULT 20 AFTER `thinking_effort`");
 
         jdbcTemplate.execute("""
             CREATE TABLE IF NOT EXISTS `im_ai_task` (
@@ -334,6 +340,8 @@ public class AiBotBootstrapRunner implements ApplicationRunner {
         p.setApiKey("");
         p.setModel(model);
         p.setTemperature(0.4);
+        p.setThinkingEffort("");
+        p.setContextWindow(20);
         p.setEnabled(false);
         p.setIsDefault(false);
         p.setLastTestMsg("");

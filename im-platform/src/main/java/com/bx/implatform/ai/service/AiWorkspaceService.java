@@ -14,6 +14,7 @@ import com.bx.implatform.ai.mapper.*;
 import com.bx.implatform.ai.vo.AiBotVO;
 import com.bx.implatform.ai.vo.AiConfigVO;
 import com.bx.implatform.ai.vo.AiProviderVO;
+import com.bx.implatform.entity.Friend;
 import com.bx.implatform.entity.Group;
 import com.bx.implatform.entity.GroupMember;
 import com.bx.implatform.entity.GroupMessage;
@@ -23,10 +24,13 @@ import com.bx.implatform.enums.MessageType;
 import com.bx.implatform.exception.GlobalException;
 import com.bx.implatform.mapper.GroupMapper;
 import com.bx.implatform.mapper.UserMapper;
+import com.bx.implatform.service.FriendService;
 import com.bx.implatform.service.GroupMemberService;
 import com.bx.implatform.service.GroupMessageService;
+import com.bx.implatform.service.PrivateMessageService;
 import com.bx.implatform.session.SessionContext;
 import com.bx.implatform.session.UserSession;
+import com.bx.implatform.vo.FriendVO;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -60,6 +64,38 @@ public class AiWorkspaceService {
     @Lazy
     @Autowired
     private GroupMessageService groupMessageService;
+
+    @Lazy
+    @Autowired
+    private FriendService friendService;
+
+    @Lazy
+    @Autowired
+    private PrivateMessageService privateMessageService;
+
+    public static final String PRIVATE_NEW_SESSION_MARKER = "已开启新对话，以上消息不再计入上下文";
+    public static final Set<String> VALID_THINKING_EFFORTS = Set.of("", "off", "low", "medium", "high");
+
+    public static String normalizeThinkingEffort(String raw) {
+        if (StrUtil.isBlank(raw)) {
+            return "";
+        }
+        String v = raw.trim().toLowerCase();
+        if ("default".equals(v) || "auto".equals(v)) {
+            return "";
+        }
+        if ("none".equals(v) || "disabled".equals(v)) {
+            return "off";
+        }
+        return VALID_THINKING_EFFORTS.contains(v) ? v : "";
+    }
+
+    public static int clampContextWindow(Integer raw, int fallback) {
+        if (raw == null) {
+            return fallback;
+        }
+        return Math.max(0, Math.min(100, raw));
+    }
 
     // ==================== 全局配置 ====================
 
@@ -139,6 +175,72 @@ public class AiWorkspaceService {
         return getDefaultReadyProvider();
     }
 
+    public int resolveContextWindowForBot(AiBot bot) {
+        AiProvider provider = resolveProviderForBot(bot);
+        if (provider != null && provider.getContextWindow() != null) {
+            return clampContextWindow(provider.getContextWindow(), 20);
+        }
+        AiConfig cfg = getRawConfig();
+        return clampContextWindow(cfg.getContextWindow(), 20);
+    }
+
+    public AiBot findBotByUserId(Long userId) {
+        if (userId == null) {
+            return null;
+        }
+        LambdaQueryWrapper<AiBot> q = Wrappers.lambdaQuery();
+        q.eq(AiBot::getUserId, userId).last("limit 1");
+        return aiBotMapper.selectOne(q);
+    }
+
+    /**
+     * 静默建立用户与 AI 机器人的双向好友关系（无冗余系统打扰消息），使 1 对 1 私聊原生支持离线同步与推送
+     */
+    public void ensureBotFriendshipSilent(Long userId, Long botUserId) {
+        if (userId == null || botUserId == null || userId.equals(botUserId)) {
+            return;
+        }
+        if (!Boolean.TRUE.equals(friendService.isFriend(userId, botUserId))) {
+            friendService.bindFriend(userId, botUserId);
+        }
+        if (!Boolean.TRUE.equals(friendService.isFriend(botUserId, userId))) {
+            friendService.bindFriend(botUserId, userId);
+        }
+    }
+
+    /**
+     * 一键开启与指定 AI 机器人的 1 对 1 私聊
+     */
+    public FriendVO startPrivateChatWithBot(Long botId) {
+        UserSession session = SessionContext.getSession();
+        AiBot bot = aiBotMapper.selectById(botId);
+        if (bot == null) {
+            throw new GlobalException("AI 机器人不存在");
+        }
+        if (!Boolean.TRUE.equals(bot.getEnabled())) {
+            throw new GlobalException("该 AI 尚未启用，请先在「设置 → AI 助手配置」开启后再私聊");
+        }
+        ensureBotFriendshipSilent(session.getUserId(), bot.getUserId());
+        return friendService.findFriend(bot.getUserId());
+    }
+
+    /**
+     * 重置当前用户与指定 AI 机器人的 1 对 1 私聊上下文（发送分割线，之后提问只携带该线之后的新消息）
+     */
+    public void resetPrivateContext(Long botUserId) {
+        UserSession session = SessionContext.getSession();
+        AiBot bot = findBotByUserId(botUserId);
+        if (bot == null) {
+            throw new GlobalException("目标用户不是 AI 机器人");
+        }
+        ensureBotFriendshipSilent(session.getUserId(), bot.getUserId());
+        privateMessageService.sendBotPrivateTip(
+            bot.getUserId(),
+            session.getUserId(),
+            "——— " + PRIVATE_NEW_SESSION_MARKER + " ———"
+        );
+    }
+
     public AiConfigVO getPublicConfig() {
         AiConfig cfg = getRawConfig();
         AiProvider def = getDefaultReadyProvider();
@@ -164,7 +266,7 @@ public class AiWorkspaceService {
             cfg.setTemperature(Math.max(0.0, Math.min(1.5, dto.getTemperature())));
         }
         if (dto.getContextWindow() != null) {
-            cfg.setContextWindow(Math.max(4, Math.min(50, dto.getContextWindow())));
+            cfg.setContextWindow(clampContextWindow(dto.getContextWindow(), 20));
         }
         if (dto.getAutoJoinNewGroup() != null) {
             cfg.setAutoJoinNewGroup(dto.getAutoJoinNewGroup());
@@ -232,6 +334,10 @@ public class AiWorkspaceService {
         p.setApiKey(StrUtil.blankToDefault(dto.getApiKey(), "").trim());
         p.setModel(dto.getModel().trim());
         p.setTemperature(dto.getTemperature() != null ? Math.max(0.0, Math.min(1.5, dto.getTemperature())) : 0.4);
+        p.setThinkingEffort(normalizeThinkingEffort(dto.getThinkingEffort()));
+        AiConfig globalCfg = getRawConfig();
+        int defaultWin = clampContextWindow(globalCfg.getContextWindow(), 20);
+        p.setContextWindow(clampContextWindow(dto.getContextWindow(), defaultWin));
         boolean enabled = dto.getEnabled() == null || Boolean.TRUE.equals(dto.getEnabled());
         p.setEnabled(enabled);
         p.setIsDefault(Boolean.TRUE.equals(dto.getIsDefault()));
@@ -268,6 +374,12 @@ public class AiWorkspaceService {
         }
         if (dto.getTemperature() != null) {
             p.setTemperature(Math.max(0.0, Math.min(1.5, dto.getTemperature())));
+        }
+        if (dto.getThinkingEffort() != null) {
+            p.setThinkingEffort(normalizeThinkingEffort(dto.getThinkingEffort()));
+        }
+        if (dto.getContextWindow() != null) {
+            p.setContextWindow(clampContextWindow(dto.getContextWindow(), 20));
         }
         if (dto.getEnabled() != null) {
             p.setEnabled(dto.getEnabled());
@@ -420,6 +532,12 @@ public class AiWorkspaceService {
                     .set(GroupMember::getUserNickName, p.getName())
                     .set(GroupMember::getVersion, groupMemberService.getNextVersion());
                 groupMemberService.update(gmUpdate);
+
+                LambdaUpdateWrapper<Friend> fUpdate = Wrappers.lambdaUpdate();
+                fUpdate.eq(Friend::getFriendId, bot.getUserId())
+                    .set(Friend::getFriendNickName, p.getName())
+                    .set(Friend::getVersion, friendService.getNextVersion());
+                friendService.update(fUpdate);
             }
             if (!Objects.equals(p.getBotUserId(), bot.getUserId())) {
                 p.setBotUserId(bot.getUserId());
@@ -467,6 +585,8 @@ public class AiWorkspaceService {
         vo.setApiKeyMasked(maskKey(p.getApiKey()));
         vo.setModel(p.getModel());
         vo.setTemperature(p.getTemperature());
+        vo.setThinkingEffort(normalizeThinkingEffort(p.getThinkingEffort()));
+        vo.setContextWindow(clampContextWindow(p.getContextWindow(), 20));
         vo.setEnabled(Boolean.TRUE.equals(p.getEnabled()));
         vo.setReady(isProviderReady(p));
         vo.setIsDefault(Boolean.TRUE.equals(p.getIsDefault()));
@@ -558,6 +678,12 @@ public class AiWorkspaceService {
                 .set(GroupMember::getUserNickName, bot.getName())
                 .set(GroupMember::getVersion, groupMemberService.getNextVersion());
             groupMemberService.update(gmUpdate);
+
+            LambdaUpdateWrapper<Friend> fUpdate = Wrappers.lambdaUpdate();
+            fUpdate.eq(Friend::getFriendId, bot.getUserId())
+                .set(Friend::getFriendNickName, bot.getName())
+                .set(Friend::getVersion, friendService.getNextVersion());
+            friendService.update(fUpdate);
         }
         Map<String, AiProvider> providerMap = listAllProviderEntities().stream()
             .collect(Collectors.toMap(AiProvider::getCode, p -> p, (a, b) -> a));
@@ -741,12 +867,18 @@ public class AiWorkspaceService {
             ? providerMap.get(bot.getProviderCode())
             : defaultProvider;
         if (effective != null) {
+            vo.setProviderId(effective.getId());
             vo.setProviderName(effective.getName());
             vo.setProviderModel(effective.getModel());
+            vo.setProviderThinkingEffort(normalizeThinkingEffort(effective.getThinkingEffort()));
+            vo.setProviderContextWindow(clampContextWindow(effective.getContextWindow(), 20));
             vo.setProviderReady(isProviderReady(effective));
         } else {
+            vo.setProviderId(null);
             vo.setProviderName("内置演示引擎");
             vo.setProviderModel("Mock");
+            vo.setProviderThinkingEffort("");
+            vo.setProviderContextWindow(clampContextWindow(getRawConfig().getContextWindow(), 20));
             vo.setProviderReady(false);
         }
         return vo;

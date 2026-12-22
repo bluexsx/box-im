@@ -2,8 +2,39 @@
   <div class="chat-box" @click="onClickChatBox" @mousemove="readedMessage">
     <el-container>
       <el-header height="60px">
-        <div class="title">{{ title }}</div>
+        <div class="title-wrap">
+          <div class="title">{{ title }}</div>
+          <div v-if="isPrivate && activeAiBot" class="ai-private-badges">
+            <el-tag size="small" :type="activeAiBot.providerReady ? 'success' : 'warning'" effect="light">
+              {{ activeAiBot.providerModel }}
+            </el-tag>
+            <el-tag size="small" type="info" effect="plain">
+              思考:{{ formatThinkingEffort(activeAiBot.providerThinkingEffort) }}
+            </el-tag>
+            <el-tag size="small" type="info" effect="plain">
+              上下文:{{ formatContextWindow(activeAiBot.providerContextWindow) }}
+            </el-tag>
+          </div>
+        </div>
         <div class="header-actions">
+          <el-button
+            v-if="isPrivate && activeAiBot && activeAiBot.providerId"
+            size="small"
+            plain
+            :icon="Setting"
+            @click="openQuickAiParamDialog">
+            模型参数
+          </el-button>
+          <el-button
+            v-if="isPrivate && activeAiBot"
+            size="small"
+            type="primary"
+            plain
+            :icon="RefreshRight"
+            :loading="resettingAiContext"
+            @click="onResetAiContext">
+            新对话
+          </el-button>
           <el-button v-if="isGroup && group && !group.quit" class="btn-ai-collab" type="primary" plain size="small" :icon="Cpu" @click="openAiDrawer">
             AI 协作
           </el-button>
@@ -75,10 +106,13 @@
                     class="icon iconfont icon-receipt"
                     :class="{ 'chat-tool-active': isReceipt }"
                     @click="onSwitchReceipt" />
-                  <div v-show="isPrivate" title="语音通话" class="icon iconfont icon-rtc-voice" @click="showPrivateVideo('voice')" />
+                  <div v-show="isPrivate && !activeAiBot" title="语音通话" class="icon iconfont icon-rtc-voice" @click="showPrivateVideo('voice')" />
                   <div v-show="isGroup" title="多人通话" class="icon iconfont icon-rtc-video" @click="onGroupVideo" />
-                  <div v-show="isPrivate" title="视频通话" class="icon iconfont icon-rtc-video" @click="showPrivateVideo('video')" />
+                  <div v-show="isPrivate && !activeAiBot" title="视频通话" class="icon iconfont icon-rtc-video" @click="showPrivateVideo('video')" />
                   <div title="聊天记录" class="icon iconfont icon-chat-history" @click="showHistoryBox" />
+                  <span v-if="isPrivate && activeAiBot" class="ai-private-input-hint">
+                    1 对 1 直连对话 · 直接发送消息即可 · 输入 /new 开启新上下文
+                  </span>
                 </div>
                 <div class="send-content-area">
                   <ChatInput ref="chatInputRef" :group="isGroup ? group : undefined" :group-members="groupMembers" @submit="sendMessage" />
@@ -127,15 +161,38 @@
       :group-id="group.id"
       @reload-group="loadGroup(group.id)"
       @at-bot="onAtMember" />
+    <el-dialog v-model="quickParamDialogVisible" :title="`调整 ${activeAiBot?.name || 'AI'} 模型参数`" width="460px" destroy-on-close>
+      <el-form label-width="95px">
+        <el-form-item label="当前模型">
+          <span>{{ activeAiBot?.providerName }} · <code>{{ activeAiBot?.providerModel }}</code></span>
+        </el-form-item>
+        <el-form-item label="思考强度">
+          <el-select v-model="quickParamForm.thinkingEffort" style="width: 100%">
+            <el-option v-for="opt in THINKING_EFFORT_OPTIONS" :key="opt.value" :value="opt.value" :label="opt.label" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="上下文条数">
+          <el-input-number v-model="quickParamForm.contextWindow" :min="0" :max="100" :step="2" />
+          <span style="margin-left: 8px; font-size: 12px; color: #6b7280">0 = 单轮无历史记忆</span>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="quickParamDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="savingQuickParam" @click="onSaveQuickAiParams">保存并立即生效</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Cpu, Loading, MoreFilled, Promotion, Warning } from '@element-plus/icons-vue';
+import { Cpu, Loading, MoreFilled, Promotion, RefreshRight, Setting, Warning } from '@element-plus/icons-vue';
 import ChatAiDrawer from '@/components/chat/ChatAiDrawer.vue';
+import { listAiBots, resetAiPrivateContext, updateAiProvider } from '@/api/ai';
+import type { AiBotVO } from '@/api/ai/types';
+import { formatContextWindow, formatThinkingEffort, THINKING_EFFORT_OPTIONS, type ThinkingEffortValue } from '@/utils/aiChat';
 import ChatMessageItem from '@/components/chat/ChatMessageItem.vue';
 import ChatInput, { type ChatInputSubmitItem } from '@/components/chat/ChatInput.vue';
 import ChatEmotion from '@/components/chat/ChatEmotion.vue';
@@ -515,7 +572,13 @@ const sendMessage = async (fullList: ChatInputSubmitItem[]) => {
   resetEditor();
   readedMessage();
   const sendTextPrefix = isReceipt.value ? '【回执消息】' : '';
-  for (const msg of fullList) {
+  // 当同一条输入同时包含文件/图片附件和文字（如 @AI 帮我总结这个文件）时，
+  // 先上传并发送附件落库，最后再发文字触发 AI，确保 AI 立即可读取同批发送的附件。
+  const orderedList = [
+    ...fullList.filter((m) => m.type !== 'text'),
+    ...fullList.filter((m) => m.type === 'text')
+  ];
+  for (const msg of orderedList) {
     if (msg.type === 'text') {
       await sendTextMessage(sendTextPrefix + msg.content, msg.atUserIds);
     } else if (msg.type === 'image') {
@@ -720,6 +783,58 @@ const openAiDrawer = () => {
   aiDrawerRef.value?.open('bots');
 };
 
+const activeAiBot = ref<AiBotVO | null>(null);
+const resettingAiContext = ref(false);
+const quickParamDialogVisible = ref(false);
+const savingQuickParam = ref(false);
+const quickParamForm = reactive({
+  thinkingEffort: '' as ThinkingEffortValue,
+  contextWindow: 20
+});
+
+const loadPrivateAiBotInfo = async (targetUserId: number) => {
+  try {
+    const bots = await listAiBots();
+    activeAiBot.value = bots.find((b) => b.userId === targetUserId) || null;
+  } catch {
+    activeAiBot.value = null;
+  }
+};
+
+const openQuickAiParamDialog = () => {
+  if (!activeAiBot.value) return;
+  quickParamForm.thinkingEffort = (activeAiBot.value.providerThinkingEffort || '') as ThinkingEffortValue;
+  quickParamForm.contextWindow = activeAiBot.value.providerContextWindow ?? 20;
+  quickParamDialogVisible.value = true;
+};
+
+const onSaveQuickAiParams = async () => {
+  if (!activeAiBot.value?.providerId) return;
+  savingQuickParam.value = true;
+  try {
+    await updateAiProvider(activeAiBot.value.providerId, {
+      thinkingEffort: quickParamForm.thinkingEffort,
+      contextWindow: quickParamForm.contextWindow
+    });
+    quickParamDialogVisible.value = false;
+    await loadPrivateAiBotInfo(props.conversation.targetId);
+    ElMessage.success('已更新思考强度与上下文条数，下条消息立即生效');
+  } finally {
+    savingQuickParam.value = false;
+  }
+};
+
+const onResetAiContext = async () => {
+  if (!activeAiBot.value) return;
+  resettingAiContext.value = true;
+  try {
+    await resetAiPrivateContext(activeAiBot.value.userId);
+    ElMessage.success('已开启新对话，以上消息不再计入上下文');
+  } finally {
+    resettingAiContext.value = false;
+  }
+};
+
 const onAudioStateChange = (state: string, message: ChatMessage) => {
   if (state !== 'PLAYING') {
     return;
@@ -904,13 +1019,14 @@ const onNewMessage = async (message: ChatMessage) => {
 
 const initConversation = async () => {
   userInfo.value = undefined;
+  activeAiBot.value = null;
   showSide.value = false;
   isReceipt.value = false;
   emoBoxRef.value?.close();
   if (isGroup.value) {
     await loadGroup(props.conversation.targetId);
   } else if (isPrivate.value) {
-    await loadFriend(props.conversation.targetId);
+    await Promise.all([loadFriend(props.conversation.targetId), loadPrivateAiBotInfo(props.conversation.targetId)]);
     // 加载已读状态
     await loadReaded(props.conversation.targetId);
   }
@@ -979,8 +1095,27 @@ onUnmounted(() => {
     line-height: 60px;
     border-bottom: var(--im-border);
 
+    .title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      padding-right: 220px;
+    }
+
     .title {
       font-size: var(--im-font-size-larger);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ai-private-badges {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: nowrap;
+      line-height: normal;
     }
 
     .header-actions {
@@ -1085,6 +1220,14 @@ onUnmounted(() => {
         background: #fff;
         color: #4a4a4a;
         gap: 10px;
+
+        .ai-private-input-hint {
+          margin-left: auto;
+          font-size: 12px;
+          color: #9ca3af;
+          white-space: nowrap;
+          user-select: none;
+        }
 
         > div,
         > .el-icon {

@@ -12,6 +12,9 @@ public class AiConfigTestVO {
     private Long latencyMs;
     private String requestModel;
     private String returnedModel;
+    private String thinkingEffort;
+    private Boolean thinkingFallback;
+    private Integer reasoningTokens;
     private Integer totalTokens;
     private String replyPreview;
     private String errorMessage;
