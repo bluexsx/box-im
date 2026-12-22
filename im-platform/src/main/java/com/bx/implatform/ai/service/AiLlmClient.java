@@ -27,7 +27,12 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.text.SimpleDateFormat;
 import java.time.Duration;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -47,10 +52,22 @@ public class AiLlmClient {
     private static final String MOCK_MARKER = "\n\n—— 🧪 运行模式：";
     private static final int MAX_TOTAL_ATTACHMENT_CHARS = 24_000;
     private static final int MAX_INLINE_IMAGES = 3;
+    private static final DateTimeFormatter CN_TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm (EEEE)", Locale.CHINA);
+    private static final Pattern URL_PATTERN = Pattern.compile("https?://[\\w\\-._~:/?#\\[\\]@!$&'()*+,;=%]+");
+    private static final Pattern WEATHER_CITY_PATTERN = Pattern.compile(
+        "([\\u4e00-\\u9fffA-Za-z]{2,12}?)\\s*(?:今天|明天|后天|近期|最近|未来|实时|当前|现在|本周|这周)?\\s*(?:的)?(?:天气|气温|温度|预报|下雨|下雪|降雨|冷不冷|热不热)"
+    );
+
+    private enum ToolMode {
+        DIRECT_WEB,
+        GROUP_ROLE,
+        PRIVATE_ROLE
+    }
 
     private final AiWorkspaceService workspaceService;
     private final AiToolService toolService;
     private final AiAttachmentService attachmentService;
+    private final AiWebService webService;
 
     private final HttpClient httpClient = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(15))
@@ -123,8 +140,8 @@ public class AiLlmClient {
                 );
             }
             BuiltPrompt built = buildGroupMessages(provider, group, bot, triggerMessage, historyMessages, false);
-            return executeChatCompletion(provider, built, false, false, group.getId(), bot.getName(), triggerMessage.getId(),
-                countValidGroupHistory(historyMessages, triggerMessage.getId()), contextWindowLimit, "群聊");
+            return executeChatCompletion(provider, built, ToolMode.DIRECT_WEB, group.getId(), bot.getName(), triggerMessage.getId(),
+                stripBotMention(triggerMessage.getContent(), bot.getName()), countValidGroupHistory(historyMessages, triggerMessage.getId()), contextWindowLimit, "群聊");
         }
 
         boolean explicitBound = StrUtil.isNotBlank(bot.getProviderCode());
@@ -137,14 +154,14 @@ public class AiLlmClient {
                 );
             }
             BuiltPrompt built = buildGroupMessages(provider, group, bot, triggerMessage, historyMessages, true);
-            return executeChatCompletion(provider, built, true, false, group.getId(), bot.getName(), triggerMessage.getId(),
-                countValidGroupHistory(historyMessages, triggerMessage.getId()), contextWindowLimit, "群聊");
+            return executeChatCompletion(provider, built, ToolMode.GROUP_ROLE, group.getId(), bot.getName(), triggerMessage.getId(),
+                stripBotMention(triggerMessage.getContent(), bot.getName()), countValidGroupHistory(historyMessages, triggerMessage.getId()), contextWindowLimit, "群聊");
         }
 
         if (!"mock".equalsIgnoreCase(cfg.getMode()) && provider != null && workspaceService.isProviderReady(provider)) {
             BuiltPrompt built = buildGroupMessages(provider, group, bot, triggerMessage, historyMessages, true);
-            return executeChatCompletion(provider, built, true, false, group.getId(), bot.getName(), triggerMessage.getId(),
-                countValidGroupHistory(historyMessages, triggerMessage.getId()), contextWindowLimit, "群聊");
+            return executeChatCompletion(provider, built, ToolMode.GROUP_ROLE, group.getId(), bot.getName(), triggerMessage.getId(),
+                stripBotMention(triggerMessage.getContent(), bot.getName()), countValidGroupHistory(historyMessages, triggerMessage.getId()), contextWindowLimit, "群聊");
         }
 
         return runSmartMock(group, bot, triggerMessage, historyMessages);
@@ -174,7 +191,8 @@ public class AiLlmClient {
                 );
             }
             BuiltPrompt built = buildPrivateMessages(provider, user, bot, triggerMessage, historyMessages, false);
-            return executeChatCompletion(provider, built, false, true, 0L, bot.getName(), triggerMessage.getId(),
+            return executeChatCompletion(provider, built, ToolMode.DIRECT_WEB, 0L, bot.getName(), triggerMessage.getId(),
+                MessageType.TEXT.code().equals(triggerMessage.getType()) ? StrUtil.blankToDefault(triggerMessage.getContent(), "") : "",
                 actualHistoryCount, contextWindowLimit, "私聊");
         }
 
@@ -188,13 +206,15 @@ public class AiLlmClient {
                 );
             }
             BuiltPrompt built = buildPrivateMessages(provider, user, bot, triggerMessage, historyMessages, true);
-            return executeChatCompletion(provider, built, true, true, 0L, bot.getName(), triggerMessage.getId(),
+            return executeChatCompletion(provider, built, ToolMode.PRIVATE_ROLE, 0L, bot.getName(), triggerMessage.getId(),
+                MessageType.TEXT.code().equals(triggerMessage.getType()) ? StrUtil.blankToDefault(triggerMessage.getContent(), "") : "",
                 actualHistoryCount, contextWindowLimit, "私聊");
         }
 
         if (!"mock".equalsIgnoreCase(cfg.getMode()) && provider != null && workspaceService.isProviderReady(provider)) {
             BuiltPrompt built = buildPrivateMessages(provider, user, bot, triggerMessage, historyMessages, true);
-            return executeChatCompletion(provider, built, true, true, 0L, bot.getName(), triggerMessage.getId(),
+            return executeChatCompletion(provider, built, ToolMode.PRIVATE_ROLE, 0L, bot.getName(), triggerMessage.getId(),
+                MessageType.TEXT.code().equals(triggerMessage.getType()) ? StrUtil.blankToDefault(triggerMessage.getContent(), "") : "",
                 actualHistoryCount, contextWindowLimit, "私聊");
         }
 
@@ -391,11 +411,11 @@ public class AiLlmClient {
     private String executeChatCompletion(
         AiProvider provider,
         BuiltPrompt built,
-        boolean allowTools,
-        boolean privateToolOnly,
+        ToolMode toolMode,
         Long groupIdForTools,
         String botName,
         Long triggerMsgId,
+        String rawQuestion,
         int actualHistoryCount,
         int contextWindowLimit,
         String sceneLabel
@@ -403,11 +423,14 @@ public class AiLlmClient {
         JSONArray messages = built.getMessages();
         AttachmentStats stats = built.getAttachmentStats();
 
-        JSONArray tools = !allowTools
-            ? new JSONArray()
-            : (privateToolOnly ? toolService.buildPrivateToolSchemas() : toolService.buildToolSchemas());
+        JSONArray tools = switch (toolMode) {
+            case DIRECT_WEB -> toolService.buildDirectChatToolSchemas();
+            case PRIVATE_ROLE -> toolService.buildPrivateToolSchemas();
+            case GROUP_ROLE -> toolService.buildToolSchemas();
+        };
         List<String> toolLogs = new ArrayList<>();
-        boolean enableTools = allowTools && !tools.isEmpty();
+        boolean enableTools = !tools.isEmpty();
+        boolean fallbackWebInjected = false;
 
         String effort = AiWorkspaceService.normalizeThinkingEffort(provider.getThinkingEffort());
         boolean enableThinkingParam = StrUtil.isNotBlank(effort);
@@ -421,7 +444,7 @@ public class AiLlmClient {
 
         try {
             int fallbackRetries = 0;
-            for (int step = 0; step < 3; step++) {
+            for (int step = 0; step < 4; step++) {
                 JSONObject reqBody = new JSONObject();
                 reqBody.put("model", provider.getModel());
                 reqBody.put("messages", messages);
@@ -463,8 +486,12 @@ public class AiLlmClient {
                         continue;
                     }
                     if (enableTools && step == 0 && (errLower.contains("tool") || !thinkingApplied)) {
-                        log.warn("服务商 [{}] 模型 {} 返回 400，关闭 tools 自动重试: {}", provider.getName(), provider.getModel(), errBody);
+                        log.warn("服务商 [{}] 模型 {} 返回 400，关闭 tools 并尝试联网兜底重试: {}", provider.getName(), provider.getModel(), errBody);
                         enableTools = false;
+                        if (!fallbackWebInjected) {
+                            fallbackWebInjected = true;
+                            injectFallbackWebContextIfNeeded(messages, rawQuestion, toolLogs);
+                        }
                         fallbackRetries++;
                         step--;
                         continue;
@@ -709,11 +736,14 @@ public class AiLlmClient {
         StringBuilder sysSb = new StringBuilder();
         sysSb.append(bot.getSystemPrompt());
         sysSb.append("\n\n=== 运行环境 ===");
-        sysSb.append("\n当前模式：群聊协同（已接入群内文件正文解析与图片附件同步）");
+        sysSb.append("\n当前模式：群聊协同（已接入实时联网搜索、实时天气、网页读取、群内文件正文解析与图片多模态）");
+        sysSb.append("\n当前系统时间：").append(nowCnTimeString());
         sysSb.append("\n当前服务商：").append(provider.getName());
         sysSb.append("\n当前调用模型：").append(provider.getModel());
         String effort = AiWorkspaceService.normalizeThinkingEffort(provider.getThinkingEffort());
         sysSb.append("\n思考强度配置：").append(StrUtil.isBlank(effort) ? "模型默认" : effort);
+        sysSb.append("\n可用实时联网工具：get_weather（查实时天气与未来预报）、web_search（联网搜索最新资讯/新闻/事实）、fetch_webpage（读取公开网页正文）。");
+        sysSb.append("\n重要原则：凡涉及任何城市天气、今天新闻、实时信息、最新动态或网页链接，必须直接调用上述工具查询真实数据后作答，绝不要直接声称“无法联网”。");
         sysSb.append("\n（如成员询问你当前接入的服务商和模型，请如实回答为 ")
             .append(provider.getName()).append(" / ").append(provider.getModel()).append("）");
         sysSb.append("\n群名称：").append(StrUtil.blankToDefault(group.getName(), "工作群"));
@@ -745,19 +775,33 @@ public class AiLlmClient {
             }
         }
 
-        // 从最新往旧预分配附件字数预算与图片名额，保证最近上传的文件/图片优先完整送给模型
+        // 从最新往旧预分配附件字数预算与图片名额：
+        // - 最近 3 条内的文件，或用户提问明显涉及文档/文件/附件/总结/文件名时，100% 附带全文；
+        // - 更早的历史文件且当前只是普通闲聊/查天气时，仅保留文件名摘要避免浪费上万 Token 与延迟。
+        String triggerLower = StrUtil.blankToDefault(triggerMessage.getContent(), "").toLowerCase();
+        boolean questionMentionsFile = mentionsDocumentIntent(triggerLower);
         Map<Integer, String> renderedLines = new HashMap<>();
         List<String> imageDataUrlsReversed = new ArrayList<>();
         int remainingAttachChars = MAX_TOTAL_ATTACHMENT_CHARS;
 
         for (int i = validHist.size() - 1; i >= 0; i--) {
             GroupMessage m = validHist.get(i);
+            boolean isRecentMessage = (validHist.size() - 1 - i) < 3;
             String time = m.getSendTime() != null ? sdf.format(m.getSendTime()) : "--:--";
             String sender = StrUtil.blankToDefault(m.getSendNickName(), "群成员");
 
             if (MessageType.FILE.code().equals(m.getType())) {
-                stats.setFilesMentioned(stats.getFilesMentioned() + 1);
                 AiAttachmentService.FileAttachment fa = attachmentService.extractFileAttachment(m.getContent());
+                boolean nameMatched = StrUtil.isNotBlank(fa.getName()) && triggerLower.contains(fa.getName().toLowerCase().replaceFirst("\\.[^.]+$", ""));
+                boolean shouldIncludeBody = isRecentMessage || questionMentionsFile || nameMatched;
+                if (!shouldIncludeBody) {
+                    renderedLines.put(i, String.format(
+                        "[%s] %s 曾发送文件附件《%s》(%s)（较早历史附件，当前提问未提及故未展开正文）\n",
+                        time, sender, fa.getName(), attachmentService.formatFileSize(fa.getSize())
+                    ));
+                    continue;
+                }
+                stats.setFilesMentioned(stats.getFilesMentioned() + 1);
                 if (fa.isParsed() && remainingAttachChars > 200) {
                     stats.setFilesParsed(stats.getFilesParsed() + 1);
                     String body = fa.getExtractedText();
@@ -850,11 +894,14 @@ public class AiLlmClient {
                 .append("（").append(provider.getModel()).append("）的一对一智能对话助手。请直接、准确、有条理地回答用户的问题。");
         }
         sysSb.append("\n\n=== 运行环境 ===");
-        sysSb.append("\n当前模式：一对一私聊（已接入文件附件正文解析与图片多模态识图）");
+        sysSb.append("\n当前模式：一对一私聊（已接入实时联网搜索、实时天气、网页读取、文件附件正文解析与图片多模态识图）");
+        sysSb.append("\n当前系统时间：").append(nowCnTimeString());
         sysSb.append("\n当前服务商：").append(provider.getName());
         sysSb.append("\n当前调用模型：").append(provider.getModel());
         String effort = AiWorkspaceService.normalizeThinkingEffort(provider.getThinkingEffort());
         sysSb.append("\n思考强度配置：").append(StrUtil.isBlank(effort) ? "模型默认" : effort);
+        sysSb.append("\n可用实时联网工具：get_weather（查实时天气与未来预报）、web_search（联网搜索最新资讯/新闻/事实）、fetch_webpage（读取公开网页正文）。");
+        sysSb.append("\n重要原则：凡涉及任何城市天气、今天新闻、实时信息、最新动态或网页链接，必须直接调用上述工具查询真实数据后作答，绝不要直接声称“无法联网”。");
         if (user != null && StrUtil.isNotBlank(user.getNickName())) {
             sysSb.append("\n当前对话用户：").append(user.getNickName());
         }
@@ -1107,6 +1154,17 @@ public class AiLlmClient {
         return decorateWithToolLogs(reply, toolLogs) + mockFooter;
     }
 
+    private String stripBotMention(String raw, String botName) {
+        if (StrUtil.isBlank(raw)) {
+            return "";
+        }
+        String s = raw.trim();
+        if (StrUtil.isNotBlank(botName)) {
+            s = s.replace("@" + botName, " ");
+        }
+        return s.replaceAll("\\s+", " ").trim();
+    }
+
     private String cleanIntent(String raw) {
         if (StrUtil.isBlank(raw)) {
             return "";
@@ -1114,5 +1172,85 @@ public class AiLlmClient {
         String cleaned = raw.replaceAll("@[A-Za-z0-9_\\u4e00-\\u9fff-]+", "");
         cleaned = cleaned.replaceFirst("^/\\S+\\s*", "");
         return cleaned.trim();
+    }
+
+    private String nowCnTimeString() {
+        return ZonedDateTime.now(ZoneId.of("Asia/Shanghai")).format(CN_TIME_FMT);
+    }
+
+    private boolean mentionsDocumentIntent(String textLower) {
+        if (StrUtil.isBlank(textLower)) {
+            return false;
+        }
+        String[] kws = {
+            "文件", "文档", "附件", "表格", "报告", "方案", "合同", "纪要", "代码", "日志",
+            "pdf", "word", "docx", "excel", "xlsx", "ppt", "pptx", "txt", "csv", "md",
+            "总结", "概括", "提炼", "分析", "核对", "评审", "对比", "提取", "翻译", "修改",
+            "上面", "刚才", "这份", "那个", "里写", "里面", "内容"
+        };
+        for (String kw : kws) {
+            if (textLower.contains(kw)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 当上游模型或中转站不支持 Function Calling（返回 400 被迫关闭 tools）时，
+     * 针对天气、网址链接与明显实时搜索问题自动在服务端执行联网查询并注入上下文。
+     */
+    private void injectFallbackWebContextIfNeeded(JSONArray messages, String rawQuestion, List<String> toolLogs) {
+        String q = StrUtil.blankToDefault(rawQuestion, "").trim();
+        if (q.isEmpty() || messages == null || messages.isEmpty()) {
+            return;
+        }
+        StringBuilder extra = new StringBuilder();
+
+        // 1. 网页链接抓取
+        Matcher um = URL_PATTERN.matcher(q);
+        if (um.find()) {
+            String url = um.group();
+            JSONObject res = webService.fetchWebpage(url);
+            if (Boolean.TRUE.equals(res.getBoolean("ok"))) {
+                toolLogs.add("• 读取网页正文「" + StrUtil.blankToDefault(res.getString("title"), url) + "」");
+                extra.append("\n\n【系统已实时读取网页内容】\n").append(res.toJSONString());
+            }
+        }
+
+        // 2. 城市实时天气查询
+        Matcher wm = WEATHER_CITY_PATTERN.matcher(q);
+        if (wm.find()) {
+            String city = wm.group(1).replaceAll("^(帮我查|查一下|查询|请问|看看|今天|明天)", "").trim();
+            if (StrUtil.isNotBlank(city)) {
+                JSONObject wRes = webService.getWeather(city);
+                if (Boolean.TRUE.equals(wRes.getBoolean("ok"))) {
+                    toolLogs.add("• 联网查询「" + StrUtil.blankToDefault(wRes.getString("location"), city) + "」实时天气与预报");
+                    extra.append("\n\n【系统已实时联网查得天气数据】\n").append(wRes.toJSONString());
+                }
+            }
+        }
+
+        // 3. 通用实时搜索兜底
+        if (extra.length() == 0 && (q.contains("最新") || q.contains("今天") || q.contains("新闻")
+            || q.contains("热搜") || q.contains("实时") || q.contains("股价") || q.contains("汇率")
+            || q.contains("联网") || q.contains("搜一下") || q.contains("查一下"))) {
+            JSONObject sRes = webService.webSearch(q, 5);
+            if (Boolean.TRUE.equals(sRes.getBoolean("ok"))) {
+                toolLogs.add("• 实时联网搜索「" + StrUtil.sub(q, 0, 24) + "」命中 " + sRes.getIntValue("count") + " 条结果");
+                extra.append("\n\n【系统已实时联网搜索到以下资料】\n").append(sRes.toJSONString());
+            }
+        }
+
+        if (extra.length() > 0) {
+            JSONObject last = messages.getJSONObject(messages.size() - 1);
+            Object contentObj = last.get("content");
+            String appendNote = extra + "\n\n请基于以上实时联网获取的数据直接回答用户问题。";
+            if (contentObj instanceof String s) {
+                last.put("content", s + appendNote);
+            } else if (contentObj instanceof JSONArray parts) {
+                parts.add(new JSONObject().fluentPut("type", "text").fluentPut("text", appendNote));
+            }
+        }
     }
 }

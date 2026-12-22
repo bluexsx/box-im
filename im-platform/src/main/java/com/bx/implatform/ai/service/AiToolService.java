@@ -27,6 +27,7 @@ import java.util.List;
 public class AiToolService {
 
     private final AiWorkspaceService workspaceService;
+    private final AiWebService webService;
     private final GroupMapper groupMapper;
     private final RedisTemplate<String, Object> redisTemplate;
 
@@ -38,6 +39,15 @@ public class AiToolService {
         private JSONObject data;
     }
 
+    /**
+     * 直连大模型通用联网工具（群聊 / 私聊均开放）：实时天气、联网搜索、网页正文读取
+     */
+    public JSONArray buildDirectChatToolSchemas() {
+        JSONArray tools = new JSONArray();
+        appendWebToolSchemas(tools);
+        return tools;
+    }
+
     public JSONArray buildPrivateToolSchemas() {
         JSONArray tools = new JSONArray();
         tools.add(toolDef(
@@ -47,11 +57,13 @@ public class AiToolService {
                 {"query", "string", "查询关键词，例如 '幂等 超时' 或 '需求评审'"}
             }, new String[]{"query"})
         ));
+        appendWebToolSchemas(tools);
         return tools;
     }
 
     public JSONArray buildToolSchemas() {
         JSONArray tools = new JSONArray();
+        appendWebToolSchemas(tools);
         tools.add(toolDef(
             "search_knowledge_base",
             "检索团队与本群知识库（研发规范、产品清单、操作流程、项目约定等）。",
@@ -100,6 +112,31 @@ public class AiToolService {
         return tools;
     }
 
+    private void appendWebToolSchemas(JSONArray tools) {
+        tools.add(toolDef(
+            "get_weather",
+            "联网查询指定城市的实时天气（温度、体感、湿度、风速、降水）及未来 5 天天气预报。凡用户询问任何城市天气时必须优先调用此工具。",
+            paramsObj(new String[][]{
+                {"city", "string", "城市名称，例如 '南京'、'北京'、'上海'、'Tokyo'"}
+            }, new String[]{"city"})
+        ));
+        tools.add(toolDef(
+            "web_search",
+            "实时联网搜索最新新闻、时事热点、实时数据、技术文档、产品发布等互联网公开信息。",
+            paramsObj(new String[][]{
+                {"query", "string", "清晰精准的搜索关键词"},
+                {"limit", "integer", "返回条数（1-8，默认 5）"}
+            }, new String[]{"query"})
+        ));
+        tools.add(toolDef(
+            "fetch_webpage",
+            "读取指定公开网页 URL（http/https）的标题与正文内容，适合总结或分析用户发来的网页链接。",
+            paramsObj(new String[][]{
+                {"url", "string", "完整的 http:// 或 https:// 网页地址"}
+            }, new String[]{"url"})
+        ));
+    }
+
     public ToolExecResult execute(
         Long groupId,
         String actorName,
@@ -112,6 +149,32 @@ public class AiToolService {
         }
         try {
             switch (toolName) {
+                case "get_weather" -> {
+                    String city = args.getString("city");
+                    JSONObject res = webService.getWeather(city);
+                    String loc = StrUtil.blankToDefault(res.getString("location"), StrUtil.blankToDefault(city, "未知城市"));
+                    String summary = Boolean.TRUE.equals(res.getBoolean("ok"))
+                        ? String.format("联网查询「%s」实时天气与未来预报", loc)
+                        : String.format("查询「%s」天气失败：%s", loc, StrUtil.blankToDefault(res.getString("error"), "未知错误"));
+                    return new ToolExecResult(toolName, summary, res);
+                }
+                case "web_search" -> {
+                    String q = args.getString("query");
+                    int limit = args.getInteger("limit") != null ? args.getInteger("limit") : 5;
+                    JSONObject res = webService.webSearch(q, limit);
+                    int cnt = res.getIntValue("count");
+                    return new ToolExecResult(toolName,
+                        String.format("实时联网搜索「%s」命中 %d 条结果", StrUtil.blankToDefault(q, ""), cnt), res);
+                }
+                case "fetch_webpage" -> {
+                    String url = args.getString("url");
+                    JSONObject res = webService.fetchWebpage(url);
+                    String title = StrUtil.blankToDefault(res.getString("title"), StrUtil.sub(StrUtil.blankToDefault(url, ""), 0, 60));
+                    String summary = Boolean.TRUE.equals(res.getBoolean("ok"))
+                        ? String.format("读取网页正文「%s」", title)
+                        : String.format("读取网页失败：%s", StrUtil.blankToDefault(res.getString("error"), "无法访问"));
+                    return new ToolExecResult(toolName, summary, res);
+                }
                 case "search_knowledge_base" -> {
                     String q = args.getString("query");
                     List<AiKnowledge> hits = workspaceService.searchKnowledge(groupId, q, 4);
