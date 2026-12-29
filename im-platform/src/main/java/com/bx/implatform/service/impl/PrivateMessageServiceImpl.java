@@ -175,6 +175,7 @@ public class PrivateMessageServiceImpl extends ServiceImpl<PrivateMessageMapper,
         if (!messageIds.isEmpty()) {
             LambdaUpdateWrapper<PrivateMessage> updateWrapper = Wrappers.lambdaUpdate();
             updateWrapper.in(PrivateMessage::getId, messageIds);
+            updateWrapper.eq(PrivateMessage::getStatus, MessageStatus.PENDING.code());
             updateWrapper.set(PrivateMessage::getStatus, MessageStatus.DELIVERED.code());
             update(updateWrapper);
         }
